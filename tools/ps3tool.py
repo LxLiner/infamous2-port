@@ -1291,6 +1291,43 @@ def _find_param_sfo(reader):
     return None
 
 
+def _find_iso_file(reader, names):
+    """(lba, size) of the file at the path names (a list, any case), or None."""
+    pvd = reader.read_sector(16)
+    if not _pvd_ok(pvd):
+        return None
+    rec = _dir_record(pvd, 156)
+    if not rec:
+        return None
+    extent, size = rec[1], rec[2]
+    for i, want in enumerate(names):
+        found = None
+        for e, s, flags, name in _iter_dir(reader, extent, size):
+            if name.split(b';')[0].upper() == want.upper() and bool(flags & 2) == (i < len(names) - 1):
+                found = (e, s)
+                break
+        if not found:
+            return None
+        extent, size = found
+    return extent, size
+
+
+def _iso_reads(reader):
+    """True when this reader (key or none) reads the disc's files as they should read: PARAM.SFO is a PSF and,
+    when the image has encrypted regions, PS3_GAME/USRDIR/EBOOT.BIN is a SELF. PARAM.SFO alone is not enough:
+    on a PS3 disc it lies in the first, unencrypted region, so it reads the same with no key or a wrong one,
+    and an encrypted image passed as a plain one (GitHub infamous2-port#86: a right .dkey, scrambled files)."""
+    sfo = _find_param_sfo(reader)
+    if not sfo or reader.read_extent(sfo[0], 4) != b'\x00PSF':
+        return False
+    if not any(enc for _, _, enc in reader.regions):
+        return True
+    eb = _find_iso_file(reader, [b'PS3_GAME', b'USRDIR', b'EBOOT.BIN'])
+    if not eb:
+        return True                     # no EBOOT.BIN to check by (not a game disc layout): PARAM.SFO as before
+    return reader.read_extent(eb[0], 4) == b'SCE\x00'
+
+
 def _extract_iso_tree(reader, out_dir):
     pvd = reader.read_sector(16)
     if not _pvd_ok(pvd):
@@ -1367,8 +1404,7 @@ def extract_iso(in_path, out_dir, dkey=None):
 
         # Plain image: the volume descriptor and PARAM.SFO read as they lie.
         reader = IsoReader(f, size, None, regions)
-        sfo = _find_param_sfo(reader)
-        if sfo and reader.read_extent(sfo[0], 4) == b'\x00PSF':
+        if _iso_reads(reader):
             key = None
         else:
             if mark in K3Y_DECRYPTED:
@@ -1383,8 +1419,7 @@ def extract_iso(in_path, out_dir, dkey=None):
                 key = None
                 for cand in unique:
                     r = IsoReader(f, size, cand, regions)
-                    s = _find_param_sfo(r)
-                    if s and r.read_extent(s[0], 4) == b'\x00PSF':
+                    if _iso_reads(r):
                         reader, key = r, cand
                         break
                 if key is None:
