@@ -88,8 +88,16 @@ static char s_fmt_other[160];
 /* (m4) PS3_PC_GPUSKIN=1: the segment's skin block (edge223_native.c) for the hole's draw. The output vertex arrays
  * name the program inputs: the float3 at the lowest offset is the position, the CMP at +12 stream A, at +16 stream B
  * (the job writes them in its stream order). 0 = not a layout the GPU skins. */
+#if defined(__AVX2__) && defined(__FMA__)
 int edge_gskin_on(void);
 const pcr_skin* edge_gskin_take(uint32_t* seq);
+#else
+/* The module for processors without AVX2 (tools/build_module.py --isa v2) leaves edge223_native.c out (it needs
+ * AVX2 and FMA; V3_ONLY_NATIVES there), so no segment is skinned for the GPU and there is never a skin block. Without
+ * these two the v2 module did not link (v0.6.4: Setup could not build the game on a Sandy / Ivy Bridge). */
+static int edge_gskin_on(void) { return 0; }
+static const pcr_skin* edge_gskin_take(uint32_t* seq) { (void)seq; return NULL; }
+#endif
 static uint64_t s_gk[4];   /* draws: skinned on the GPU, no block, other layout, block too small */
 static uint32_t edge_skin_key(const EdgeConv* c, uint32_t blk_key)
 {
