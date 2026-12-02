@@ -53,9 +53,7 @@
 #include "spu_context.h"
 #include "spu_helpers.h"
 
-#if !defined(__AVX2__)
-#error "job216_lift_native.c needs AVX2 (the SPU sources' /arch:AVX2)"
-#endif
+#include "nat_v2.h"   /* (cpu-compat 2) the module for processors without AVX2 too: SIMDe + the exact RZ fma */
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
 #elif defined(__GNUC__)

@@ -140,7 +140,10 @@
 #include "simde-0.8.2/simde/x86/avx512/xor.h"
 #undef SIMDE_AVX512_DIR
 
-#if !defined(SIMDE_X86_AVX2_NATIVE) || !defined(SIMDE_X86_FMA_NATIVE)
+/* (cpu-compat 2) without AVX2 / FMA3 (the x86-64-v2 module): SIMDe's portable forms, every fused multiply-add the
+ * exact one-truncation nat_fma (nat_v2.h; never SIMDe's multiply-then-add) */
+#include "nat_v2.h"
+#if !NAT_V2 && (!defined(SIMDE_X86_AVX2_NATIVE) || !defined(SIMDE_X86_FMA_NATIVE))
 #error "edge223_native.c needs AVX2 and FMA (the SPU sources' /arch:AVX2): SIMDe would fall back to unfused multiply-add"
 #endif
 

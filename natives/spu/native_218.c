@@ -154,7 +154,7 @@ static inline void a218_save_regs(uint8_t* ls, const u128* g, uint32_t sp, int n
  * redone with EX = 1). Raw results that reach anything but float arithmetic are flushed (FL). */
 #define OPF(EX, raw, ex) ((EX) ? (ex) : sa_acc(acc, (raw)))
 SA_INLINE V8 sa_acc(V8* acc, V8 r) { *acc = _mm256_max_epu32(*acc, _mm256_and_si256(r, v8_set1(0x7FFFFFFFu))); return r; }
-SA_INLINE __m256 sa_bar(__m256 x) { __asm__("" : "+x"(x)); return x; }
+SA_INLINE __m256 sa_bar(__m256 x) { NAT_BAR(x); return x; }
 #define FM(a, b)      OPF(EX, v8_i(_mm256_mul_ps(sa_bar(v8_f(a)), v8_f(b))), v8_fm((a), (b)))
 #define FA(a, b)      OPF(EX, v8_i(_mm256_add_ps(sa_bar(v8_f(a)), v8_f(b))), v8_fa((a), (b)))
 #define FS(a, b)      OPF(EX, v8_i(_mm256_sub_ps(sa_bar(v8_f(a)), v8_f(b))), v8_fs((a), (b)))

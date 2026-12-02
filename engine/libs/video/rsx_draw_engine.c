@@ -10019,6 +10019,21 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
                 }
                 if (filled) { hud = 0; s_wide_filled++; }
             }
+            /* (GitHub #47) PS3RECOMP_WIDE_MAP (default 1; 0 = pinned, as before): in a frame of overlay alone (no
+             * composite: menus), a depth-tested draw is 3D drawn through one of the title's cameras -- the pause
+             * map's city -- and every camera's projection is wide (patches/port 0010: the constructor's width).
+             * Pinned into the 16:9 rectangle it came out squeezed by 16:9 / the picture's shape (half as wide at
+             * 32:9); filled across the wide picture, like the 3D frame, it has its shape, and the frame's bars
+             * still cover what lies beside the 16:9. The menu's 2D stays pinned: text and icons draw with the depth
+             * test off, and the panels and the backdrop (depth-tested) are the UI's two-matrix quads (eng_wide_ui_vp;
+             * filled, the legend's panel went off under the bars, seen at 32:9). */
+            if (hud && !s_hud_after && s_ov_mode && s_wide_fill && display) {
+                static int wm = -1;
+                if (wm < 0) { const char* e = getenv("PS3RECOMP_WIDE_MAP"); wm = !(e && e[0] == '0'); }
+                if (wm && (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1) && rsx_dsp_reg(&g.rsx, M_DEPTH_FUNC) != 0x0207u &&
+                    hvm && !eng_wide_ui_vp(hvm)) {
+                    hud = 0; filled = 4; s_wide_filled++; }
+            }
             /* (dofov) PS3RECOMP_WIDE_LOG=1 (diagnostic): once a second, the draws pinned as the HUD (after the
              * composite, display-sized): program, vertex count, the position attribute's range, the guest
              * viewport, the blend -- what tells a full-screen tint or fade from a HUD piece. */

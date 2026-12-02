@@ -25,6 +25,7 @@
 #include "native_float.h"
 #include "spu_jobrec.h"
 #include <immintrin.h>
+#include "nat_v2.h"   /* (cpu-compat 2) without AVX2 / FMA3: SIMDe's 256-bit forms and the exact RZ fma */
 
 int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*));
 void jobmod_ab654d30fd90_efe70_spu_func_00016320(spu_context* ctx);   /* the lifted functions (check mode) */
@@ -189,17 +190,17 @@ static inline Y8 y8_flush(Y8 x) { return _mm256_andnot_si256(_mm256_cmpeq_epi32(
 static inline Y8 y8_out(Y8 s, Y8* acc) { *acc = _mm256_max_epu32(*acc, _mm256_and_si256(s, Y1(0x7FFFFFFFu))); return y8_flush(s); }
 static inline Y8 y8_fm(Y8 a, Y8 b, Y8* acc)
 {
-    __m256 x = _mm256_castsi256_ps(a); __asm__("" : "+x"(x));
+    __m256 x = _mm256_castsi256_ps(a); NAT_BAR(x);
     return y8_out(_mm256_castps_si256(_mm256_mul_ps(x, _mm256_castsi256_ps(b))), acc);
 }
 static inline Y8 y8_fa(Y8 a, Y8 b, uint32_t negb, Y8* acc)
 {
-    __m256 x = _mm256_castsi256_ps(a); __asm__("" : "+x"(x));
+    __m256 x = _mm256_castsi256_ps(a); NAT_BAR(x);
     return y8_out(_mm256_castps_si256(_mm256_add_ps(x, _mm256_castsi256_ps(_mm256_xor_si256(b, Y1(negb))))), acc);
 }
 static inline Y8 y8_fmadd(Y8 a, Y8 b, Y8 c, uint32_t negp, uint32_t negc, Y8* acc)
 {
-    __m256 x = _mm256_castsi256_ps(_mm256_xor_si256(a, Y1(negp))); __asm__("" : "+x"(x));
+    __m256 x = _mm256_castsi256_ps(_mm256_xor_si256(a, Y1(negp))); NAT_BAR(x);
     return y8_out(_mm256_castps_si256(_mm256_fmadd_ps(x, _mm256_castsi256_ps(b), _mm256_castsi256_ps(_mm256_xor_si256(c, Y1(negc))))), acc);
 }
 #define Y8FM(a, b)      y8_fm((a), (b), acc)
@@ -212,7 +213,7 @@ static inline Y8 y8_fcgt(Y8 a, Y8 b) { return _mm256_cmpgt_epi32(y8_key(a), y8_k
 /* spu__xcg_cuflt(v, 147) for v < 2^31 (weight bytes): the conversion, then 2^-8 in the exponent field */
 static inline Y8 y8_cuflt147(Y8 v)
 {
-    __asm__("" : "+x"(v));
+    NAT_BAR(v);
     const Y8 fb = _mm256_castps_si256(_mm256_cvtepi32_ps(v));
     const Y8 s23 = Y1(8u << 23);
     return _mm256_and_si256(_mm256_sub_epi32(fb, s23), _mm256_cmpgt_epi32(_mm256_and_si256(fb, Y1(0x7F800000u)), s23));

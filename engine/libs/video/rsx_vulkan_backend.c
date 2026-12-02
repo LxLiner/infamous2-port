@@ -873,12 +873,31 @@ static int vk_load_library(void)
     return 0;
 }
 
+/* PS3RECOMP_VK_AS_VENDOR=0x1002 (test switch, unset = off): the engine reads this vendor ID instead of the GPU's,
+ * so every vendor default (AMD's #27 set: depth-read copies, NaN preserve, own-pixel shadow masks, no barrier
+ * batching, no framebuffer fetch at 1.0; DLSS only on NVIDIA) runs as on that vendor's card. For checking another
+ * vendor's defaults on this GPU; the driver is still this one. */
+static PFN_vkGetPhysicalDeviceProperties s_vk_real_gpdp;
+static uint32_t s_vk_as_vendor;
+static VKAPI_ATTR void VKAPI_CALL vk_gpdp_as_vendor(VkPhysicalDevice pd, VkPhysicalDeviceProperties* p)
+{
+    s_vk_real_gpdp(pd, p);
+    if (p) p->vendorID = s_vk_as_vendor;
+}
+
 static int vk_load_instance_functions(void)
 {
 #define LOAD_I(name) \
     if (!(p##name = (PFN_##name)pvkGetInstanceProcAddr(s_vk.instance, #name))) \
         { VK_LOG("missing instance function " #name "\n"); return -1; }
     VK_INSTANCE_FNS(LOAD_I)
+    { const char* e = getenv("PS3RECOMP_VK_AS_VENDOR");
+      const uint32_t v = e && *e ? (uint32_t)strtoul(e, NULL, 0) : 0u;
+      if (v) {
+          s_vk_as_vendor = v; s_vk_real_gpdp = pvkGetPhysicalDeviceProperties;
+          pvkGetPhysicalDeviceProperties = vk_gpdp_as_vendor;
+          VK_LOG("test: the GPU's vendor ID reads as 0x%04X (PS3RECOMP_VK_AS_VENDOR)\n", v);
+      } }
     return 0;
 }
 
@@ -6161,23 +6180,27 @@ static void vk_ropt_init(void)
  * out decompressed depth and stencil), after an explicit
  * attachment-write -> transfer-read barrier: the pre-ZDIRECT path, the same
  * values. Only depth reads take it; nothing else changes.
- * PS3RECOMP_VK_LOOP_COPY=1 / 0; unset: on when the device is AMD (0x1002). */
-static struct { int on, why; u32 vendor; u64 copies, draws; int told_first, told_end; } s_loop;
+ * PS3RECOMP_VK_LOOP_COPY=1 / 0 / 2 (=2: in place, in a read-only layout, vk_loop_ro). Unset: off on every GPU
+ * (2026-12-02). It was on for AMD in v0.6.4 only, never run there: in #27 the players' own copy test
+ * (PS3RECOMP_VK_ZDIRECT=0, these copies) left the spots as they were, the NaN rules (PS3RECOMP_VK_NAN_PRESERVE,
+ * RSX_FP_NAN_MODE) fixed them, and v0.6.3 shipped those without this. On AMD it cost ~4.5 ms of GPU a frame
+ * (~50 copies; 100 -> 173 fps on the m-route with PS3RECOMP_VK_AS_VENDOR=0x1002). */
+static struct { int on, ro, why; u32 vendor; u64 copies, draws; int told_first, told_end; } s_loop;
 static void vk_loop_init(void)
 {
     VkPhysicalDeviceProperties p;
     pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
     s_loop.vendor = p.vendorID;
     const char* e = getenv("PS3RECOMP_VK_LOOP_COPY");
-    if (e && *e) { s_loop.on = *e != '0'; s_loop.why = 1; }
-    else         { s_loop.on = p.vendorID == 0x1002u; s_loop.why = 0; }
+    if (e && *e) { s_loop.on = *e != '0' && *e != '2'; s_loop.ro = *e == '2'; s_loop.why = 1; }
+    else         { s_loop.on = 0; s_loop.why = 0; }
     /* the copy needs a depth aspect that copies out as floats (D32 / D32S8) */
     if (s_loop.on && s_vk.depth_format != VK_FORMAT_D32_SFLOAT &&
         s_vk.depth_format != VK_FORMAT_D32_SFLOAT_S8_UINT) { s_loop.on = 0; s_loop.why = 2; }
     VK_LOG("engine: depth reads through a decompressing copy %s (PS3RECOMP_VK_LOOP_COPY%s; GitHub #27)\n",
-           s_loop.on ? "on" : "off",
+           s_loop.on ? "on" : s_loop.ro ? "off: read in place, in a read-only layout (=2)" : "off",
            s_loop.why == 1 ? " set" : s_loop.why == 2 ? ": needs a D32 depth format"
-                           : s_loop.vendor == 0x1002u ? " unset: AMD GPU default" : " unset: not an AMD GPU");
+                           : " unset: off (the NaN rules fix #27)");
 }
 /* Explicit: depth/stencil attachment writes (and clears) before -> the
  * transfer's read of the depth target. The global barrier the copies already
@@ -6196,9 +6219,33 @@ static void vk_loop_barrier(VkImage img)
                           VK_PIPELINE_STAGE_TRANSFER_BIT,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 }
+/* PS3RECOMP_VK_LOOP_COPY=2: the in-place reads (ZDIRECT) with the depth target in
+ * DEPTH_STENCIL_READ_ONLY_OPTIMAL for the pass, GENERAL again after it. A layout transition is where a driver
+ * must make compressed depth / stencil (AMD's HTILE) readable by the texture unit -- what the copy guarantees,
+ * without the two copies a read (~0.13 ms each at 720p, ~50 a frame in the city). before: 1 = ahead of the pass. */
+static void vk_loop_ro(VkImage img, int before)
+{
+    VkImageMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = before ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : 0,
+        .dstAccessMask = before ? VK_ACCESS_SHADER_READ_BIT
+                                : (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT),
+        .oldLayout = before ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        .newLayout = before ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = img, .subresourceRange = { VK_DS_ASPECT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS } };
+    pvkCmdPipelineBarrier(s_vk.cmd,
+                          before ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT)
+                                 : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                          before ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          0, 0, NULL, 0, NULL, 1, &b);
+    if (before) s_loop.copies++;
+}
 static void vk_loop_report(void)
 {
-    if (!s_loop.on || s_loop.told_end) return;
+    if (!(s_loop.on || s_loop.ro) || s_loop.told_end) return;
     s_loop.told_end = 1;
     VK_LOG("engine: PS3RECOMP_VK_LOOP_COPY this session: %llu depth copies, %llu draws read one\n",
            (unsigned long long)s_loop.copies, (unsigned long long)s_loop.draws);
@@ -11448,8 +11495,9 @@ static VkFramebuffer vk_pass_framebuffer(VkRenderPass rp, const VkImageView* vie
 /* Binding 0 the whole of `ubo`, bindings 1..3 the views (the dummy where a
  * pass has fewer). The sampler is the nearest one: every pass reads with
  * texelFetch, which ignores it, as Metal's texture.read() has none. */
-static void vk_pass_write_set(VkDescriptorSet set, const vk_buffer* ubo,
-                              VkImageView t0, VkImageView t1, VkImageView t2)
+/* lay01: the layout textures 0 and 1 are read in (GENERAL; PS3RECOMP_VK_LOOP_COPY=2's depth reads: read-only) */
+static void vk_pass_write_set_l(VkDescriptorSet set, const vk_buffer* ubo,
+                                VkImageView t0, VkImageView t1, VkImageView t2, VkImageLayout lay01)
 {
     const VkImageView v[VK_PASS_TEXTURES] = { t0, t1, t2 };
     VkDescriptorBufferInfo bi = { ubo->buf, 0, ubo->size };
@@ -11459,13 +11507,19 @@ static void vk_pass_write_set(VkDescriptorSet set, const vk_buffer* ubo,
                                    .dstBinding = 0, .descriptorCount = 1,
                                    .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi };
     for (u32 k = 0; k < VK_PASS_TEXTURES; k++) {
-        ii[k] = (VkDescriptorImageInfo){ s_vk.sampler, v[k] ? v[k] : s_vk.dummy.view, VK_IMAGE_LAYOUT_GENERAL };
+        ii[k] = (VkDescriptorImageInfo){ s_vk.sampler, v[k] ? v[k] : s_vk.dummy.view,
+                                         (k < 2 && v[k]) ? lay01 : VK_IMAGE_LAYOUT_GENERAL };
         w[1 + k] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
                                            .dstBinding = 1 + k, .descriptorCount = 1,
                                            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                            .pImageInfo = &ii[k] };
     }
     pvkUpdateDescriptorSets(s_vk.device, 1 + VK_PASS_TEXTURES, w, 0, NULL);
+}
+static void vk_pass_write_set(VkDescriptorSet set, const vk_buffer* ubo,
+                              VkImageView t0, VkImageView t1, VkImageView t2)
+{
+    vk_pass_write_set_l(set, ubo, t0, t1, t2, VK_IMAGE_LAYOUT_GENERAL);
 }
 
 /* One pass into the command buffer being recorded: ordered after everything
@@ -12288,11 +12342,15 @@ decode:;
      * one before by barriers); a full ring flushes. Unbatched: slot 0. */
     if (s_batch.recording && s_batch.zrgba_pending >= (int)VK_ZRGBA_SETS) vk_batch_flush();
     const VkDescriptorSet zset = s_lp.zset[s_batch.recording ? (u32)s_batch.zrgba_pending : 0u];
-    vk_pass_write_set(zset, &s_lp.ssao_ubo, zview, sview, VK_NULL_HANDLE);
+    const int ro = in_place && s_loop.ro;   /* #27, PS3RECOMP_VK_LOOP_COPY=2 */
+    vk_pass_write_set_l(zset, &s_lp.ssao_ubo, zview, sview, VK_NULL_HANDLE,
+                        ro ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL);
     int rc = vk_begin();
     if (!rc) {
         if (s_batch.recording) vk_barrier_all();
+        if (ro) vk_loop_ro(z->im.img, 1);
         vk_pass_record(rp, fb, pipe, zset, w, h);
+        if (ro) vk_loop_ro(z->im.img, 0);
         if (s_batch.recording) {             /* stays in the batch; fb dies with it */
             s_batch.zrgba_pending++;
             vk_batch_retire_fb(fb);
@@ -12331,8 +12389,11 @@ static u32 vk_eng_depth_snapshot_pass(void* user, const vk_eng_obj* z, u32 gw, u
     if (vk_begin()) { pvkDestroyFramebuffer(s_vk.device, fb, NULL); vk_eng_release(user, snap); return 0; }
     vk_barrier_image(t->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
     const VkDescriptorSet zset = s_lp.zset[s_batch.recording ? (u32)s_batch.zrgba_pending : 0u];
-    vk_pass_write_set(zset, &s_lp.ssao_ubo, z->zv.view, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    vk_pass_write_set_l(zset, &s_lp.ssao_ubo, z->zv.view, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                        s_loop.ro ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL);
+    if (s_loop.ro) vk_loop_ro(z->im.img, 1);   /* #27, PS3RECOMP_VK_LOOP_COPY=2 */
     vk_pass_record(rp, fb, pipe, zset, w, h);
+    if (s_loop.ro) vk_loop_ro(z->im.img, 0);
     if (s_batch.recording) {                 /* stays in the batch; fb dies with it */
         s_batch.zrgba_pending++;
         vk_batch_retire_fb(fb);

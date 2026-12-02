@@ -1196,7 +1196,8 @@ static int pfx_out_target(VkCommandBuffer cmd, uint32_t w, uint32_t h, int need_
     if (need_up && !P.up.img) {
         /* new: DS_RCAS has never been bound, or the device was idled above */
         if (pfx_image_make(&P.up, VK_FORMAT_R8G8B8A8_UNORM, w, h,
-                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, P.rp_rgba8))
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT /* vk_postfx_sharpen_after's copy */, P.rp_rgba8))
             return -1;
         pfx_to_general(cmd, P.up.img);
         pfx_write_set(P.ds[DS_RCAS], P.up.view, P.point, NULL, P.point, NULL, P.point);
@@ -1349,6 +1350,33 @@ int vk_postfx_apply(VkCommandBuffer cmd, VkImage src, VkImageView src_view, uint
         P.qused[P.qframe] = 1;
     }
     *out = cur; *out_w = ow; *out_h = oh;
+    return 1;
+}
+/* [up] (GitHub #152 / #154) RCAS on the output of DLSS / FSR 3 / FSR 2, at the window's size, by the
+ * Sharpen setting (F2 > Graphics, PS3RECOMP_SHARPEN; 0 = none). The temporal upscalers resolve from the
+ * jittered frames a picture softer than native, and they had no sharpening after them: only FSR 1 ran RCAS.
+ * `src` (w x h, RGBA8, layout GENERAL, TRANSFER_SRC) is copied into the RCAS input and sharpened into the
+ * chain's output image. 1 with *out = that image; 0 = nothing done (keep src). */
+int vk_postfx_sharpen_after(VkCommandBuffer cmd, VkImage src, uint32_t w, uint32_t h, VkImage* out)
+{
+    const float sharp = vk_postfx_sharpen();
+    if (!P.ok || !(sharp > 0.0f) || !src || !w || !h || !pfx_pipeline(PS_RCAS)) return 0;
+    if (pfx_out_target(cmd, w, h, 1)) return 0;
+    pfx_barrier(cmd);
+    VkImageCopy c;
+    memset(&c, 0, sizeof c);
+    c.srcSubresource.aspectMask = c.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    c.srcSubresource.layerCount = c.dstSubresource.layerCount = 1;
+    c.extent.width = w; c.extent.height = h; c.extent.depth = 1;
+    qvkCmdCopyImage(cmd, src, VK_IMAGE_LAYOUT_GENERAL, P.up.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    pfx_barrier(cmd);
+    /* our 0..1 to RCAS's stops, as the FSR 1 chain does: 0.3 -> 1.4, 1 -> 0 (most) */
+    const pfx_pc rc = { { 1.0f / (float)w, 1.0f / (float)h, (float)w, (float)h },
+                        { 2.0f * (1.0f - sharp), (float)w, (float)h, vk_postfx_compare_frac() } };
+    pfx_pass(cmd, PS_RCAS, P.rp_rgba8, &P.out, P.ds[DS_RCAS], &rc);
+    pfx_barrier(cmd);
+    { static int said; if (!said) { said = 1; PFX_LOG("sharpen %.2f after the temporal upscaler (RCAS, %ux%u)\n", (double)sharp, w, h); } }
+    *out = P.out.img;
     return 1;
 }
 /* [up] the chain at the game's composite (vk_upscale.inc): the frame w x h,

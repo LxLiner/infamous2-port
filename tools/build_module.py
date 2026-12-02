@@ -32,9 +32,10 @@ MODULE_FILE = {"windows": "Infamous2Game.dll", "linux": "libInfamous2Game.so"}
 # (cpu-compat, 2026-11-30) --isa v2: the module for processors without AVX2/FMA3 (x86-64-v2: SSE4.2, POPCNT),
 # a second file beside the default one; the engine picks by cpuid (engine/include/ps3emu/ps3_cpu.h).
 MODULE_FILE_V2 = {"windows": "Infamous2Game_v2.dll", "linux": "libInfamous2Game_v2.so"}
-# The native SPU rewrites written with AVX2/FMA3 intrinsics and no fallback (an #error or 256-bit code
-# throughout): left out of the v2 module, where their hooks run the lifted job (same results, slower).
-V3_ONLY_NATIVES = {"edge223_native", "job216_lift_native", "job218_native", "native_218"}
+# Native SPU rewrites that cannot be built without AVX2/FMA3: left out of the v2 module, where their hooks run the
+# lifted job (same results, slower). (cpu-compat 2, 2026-12-02) none now: edge223_native, job216_lift_native,
+# job218_native and native_218 build for v2 through natives/spu/nat_v2.h (SIMDe's 256-bit forms, the exact RZ fma).
+V3_ONLY_NATIVES = set()
 
 
 def die(msg):

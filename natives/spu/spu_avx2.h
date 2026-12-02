@@ -25,9 +25,7 @@
 #include <immintrin.h>
 #include <stdint.h>
 
-#if !defined(__AVX2__) || !defined(__FMA__)
-#error "spu_avx2.h needs AVX2 and FMA (built with the lifted SPU flags)"
-#endif
+#include "nat_v2.h"   /* (cpu-compat 2) without AVX2 / FMA3: SIMDe's 256-bit forms and the exact RZ fma (nat_v2.h) */
 #if !SPU_X86_SIMD
 #error "spu_avx2.h needs spu_helpers.h's x86 forms (SPU_X86_SIMD)"
 #endif
@@ -79,35 +77,35 @@ static __attribute__((noinline, cold)) V8 v8_fma_slow(V8 a, V8 b, V8 c, uint32_t
 /* The empty asm keeps the compiler from evaluating an op at compile time (it would round to
  * nearest) and from contracting a mul and an add into one fma. */
 SA_INLINE V8 v8_fa(V8 a, V8 b) {
-    __m256 x = v8_f(a); __asm__("" : "+x"(x));
+    __m256 x = v8_f(a); NAT_BAR(x);
     const V8 r = v8_i(_mm256_add_ps(x, v8_f(b)));
     return __builtin_expect(v8_bad(r), 0) ? v8_fa_slow(a, b, 0) : v8_flush(r);
 }
 SA_INLINE V8 v8_fs(V8 a, V8 b) {
-    __m256 x = v8_f(a); __asm__("" : "+x"(x));
+    __m256 x = v8_f(a); NAT_BAR(x);
     const V8 r = v8_i(_mm256_sub_ps(x, v8_f(b)));
     return __builtin_expect(v8_bad(r), 0) ? v8_fa_slow(a, b, 0x80000000u) : v8_flush(r);
 }
 SA_INLINE V8 v8_fm(V8 a, V8 b) {
-    __m256 x = v8_f(a); __asm__("" : "+x"(x));
+    __m256 x = v8_f(a); NAT_BAR(x);
     const V8 r = v8_i(_mm256_mul_ps(x, v8_f(b)));
     return __builtin_expect(v8_bad(r), 0) ? v8_fm_slow(a, b) : v8_flush(r);
 }
 /* fma(a, b, c) = a*b + c */
 SA_INLINE V8 v8_fma(V8 a, V8 b, V8 c) {
-    __m256 x = v8_f(a); __asm__("" : "+x"(x));
+    __m256 x = v8_f(a); NAT_BAR(x);
     const V8 r = v8_i(_mm256_fmadd_ps(x, v8_f(b), v8_f(c)));
     return __builtin_expect(v8_bad(r), 0) ? v8_fma_slow(a, b, c, 0, 0) : v8_flush(r);
 }
 /* fms(a, b, c) = a*b - c */
 SA_INLINE V8 v8_fms(V8 a, V8 b, V8 c) {
-    __m256 x = v8_f(a); __asm__("" : "+x"(x));
+    __m256 x = v8_f(a); NAT_BAR(x);
     const V8 r = v8_i(_mm256_fmsub_ps(x, v8_f(b), v8_f(c)));
     return __builtin_expect(v8_bad(r), 0) ? v8_fma_slow(a, b, c, 0, 0x80000000u) : v8_flush(r);
 }
 /* fnms(a, b, c) = c - a*b */
 SA_INLINE V8 v8_fnms(V8 a, V8 b, V8 c) {
-    __m256 x = v8_f(a); __asm__("" : "+x"(x));
+    __m256 x = v8_f(a); NAT_BAR(x);
     const V8 r = v8_i(_mm256_fnmadd_ps(x, v8_f(b), v8_f(c)));
     return __builtin_expect(v8_bad(r), 0) ? v8_fma_slow(a, b, c, 0x80000000u, 0) : v8_flush(r);
 }

@@ -337,6 +337,13 @@ static void vk_up_finish(void)
         if (chain) s_up_reset = 0;
         if (chain && s_cam.cur[26] > 0.5f && s_cam.n_fsr2++ < 20u) VK_LOG("[up] FSR 2: history reset (camera cut)\n");
     }
+    if (chain && out && ow == d->w && oh == d->h) {   /* (#152 / #154) DLSS / FSR 3 / FSR 2's output, sharpened by the
+                                                       * Sharpen setting (they had none after them; FSR 1 has RCAS) */
+        VkImage so = VK_NULL_HANDLE;
+        vk_barrier_all();
+        if (vk_postfx_sharpen_after(s_vk.cmd, out, ow, oh, &so)) out = so;
+        vk_bb_forget();
+    }
     if (!chain)
         chain = vk_postfx_apply_split(s_vk.cmd, s_up.lo.img, s_up.lo.view, s->w, s->h, d->w, d->h, &out, &ow, &oh) &&
                 out && ow == d->w && oh == d->h;
