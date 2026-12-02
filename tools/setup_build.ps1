@@ -137,6 +137,11 @@ if (-not $Rap -and $src.Title -like "NP*") {
 }
 
 Step 1 "checking"
+# (GitHub #156) the game still open from this folder holds its engine files, so the compile cannot replace them
+# (WinError 32 at the end of a 20-minute build); say so now instead
+$running = @(Get-Process Infamous2Recomp -ErrorAction SilentlyContinue |
+             Where-Object { $_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) })
+if ($running.Count) { throw "the game is still open from this folder (Infamous2Recomp.exe): close it, then press Try again" }
 foreach ($sub in @(@("engine", "CMakeLists.txt"), @("base", "infamous2-lle\CMakeLists.txt"))) {
     if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $root $sub[0]) $sub[1]))) {
         throw "$($sub[0])\$($sub[1]) is missing: download the port again with Setup.exe (or 'git clone')"

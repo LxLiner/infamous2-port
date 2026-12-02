@@ -869,12 +869,18 @@ def step_module():
         for n in ENGINE_FILES:
             f = os.path.join(src, n)
             if os.path.isfile(f):
-                try:
-                    shutil.copy2(f, build)
-                except PermissionError:   # a running exe in that folder holds it open
-                    d = os.path.join(build, n)
-                    if not (os.path.exists(d) and os.path.getsize(d) == os.path.getsize(f)):
-                        raise
+                d = os.path.join(build, n)
+                for tries in range(21):
+                    try:
+                        shutil.copy2(f, build)
+                        break
+                    except PermissionError:   # a running exe in that folder, or a virus scanner, holds it open
+                        if os.path.exists(d) and os.path.getsize(d) == os.path.getsize(f):
+                            break
+                        if tries == 20:   # (GitHub #156) 10 s: not a scanner's quick look
+                            raise StepError(f"{d} is in use by another program, so the new one cannot replace it. Is the "
+                                            "game still open (Infamous2Recomp.exe in Task Manager)? Close it, then try again.")
+                        time.sleep(0.5)
     pgo = os.environ.get("PORT_PGO", "")
     cmd = [sys.executable, "-I", os.path.join(ROOT, "tools", "build_module.py"), "--port", PORT, "--engine", TK,
            "--out", os.path.join(build, "module-obj"), "--dll-dir", build,
