@@ -34,7 +34,9 @@ Sharp upscaling and anti-aliasing on **any** graphics card: FSR 3.1, and FSR 4 o
 Pick **Auto** and the game chooses the best one for your card.
 
 ### HD Texture Pack support
-Turn on the HD texture pack for sharper, more detailed surfaces everywhere. The pack is a separate download.
+Turn on the HD texture pack for sharper, more detailed surfaces everywhere. The pack is a separate download
+([HD texture pack, 894 MB](https://drive.google.com/file/d/19hss_ldQopYeGIXAQNuyZIBQpf29qCXW/view?usp=sharing)): unzip it into the port's folder (the one with `Play inFAMOUS 2.cmd`), then turn on
+F2 → Graphics → *HD texture pack*.
 
 ### Older CPUs are welcome
 **No AVX2 needed any more.** Sandy Bridge, Ivy Bridge, AMD FX and other older processors now run the game: Setup
@@ -183,7 +185,7 @@ slower. 1000-1200 MHz were about the same.
   people and effects, so those can look a little rougher while they move.
 - **Resolution and upscaler change in the running game,** no restart.
 - **HD texture pack support** (F2 → Graphics → *HD texture pack*, or Setup's checkbox): sharper textures from the HD
-  pack, a separate download into the port's `hdtex` folder. Smaller graphics cards load each texture at a lower size.
+  pack, a [separate download](https://drive.google.com/file/d/19hss_ldQopYeGIXAQNuyZIBQpf29qCXW/view?usp=sharing) into the port's `hdtex` folder. Smaller graphics cards load each texture at a lower size.
 - **Trophies:** a popup with the trophy's icon, grade, name and description when one unlocks, and an F2 → Trophies
   page.
 - **Detail distance** (F2 → Graphics): Low / Normal / High / Ultra moves the game's level-of-detail distances out, so
@@ -412,7 +414,7 @@ Story videos and cutscenes run at 30 fps in both, as on the PS3.
 
 - **Native 1080p and up:** F2 → Graphics → *Internal resolution*: 720p / 1080p / 1440p / 4K, with SMAA, FXAA or
   MSAA, NVIDIA DLSS and DLAA, AMD FSR, and sharpening; resolution and upscaler change in the running game.
-- **HD texture pack support:** sharper textures with the HD pack (a separate download).
+- **HD texture pack support:** sharper textures with the HD pack ([a separate download](https://drive.google.com/file/d/19hss_ldQopYeGIXAQNuyZIBQpf29qCXW/view?usp=sharing)).
 - **Any controller, plug and play:** Xbox, DualShock 4, DualSense, Switch Pro, 8BitDo and every pad in the
   community [SDL_GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB). The button pictures follow what
   you play with. Every button and key can be remapped in F2 → Controls.
@@ -587,7 +589,7 @@ A decrypted image is read directly. An encrypted one (a raw copy of the disc) ne
 `Setup.exe` is not code-signed, because signing a program costs money. So Windows SmartScreen or an antivirus may
 warn about it, as they can for any new, unsigned file. On the Windows message, click **More info**, then **Run
 anyway**. The source is open (`tools/setup_exe/` in this repository), and here is the VirusTotal scan of this
-release's `Setup.exe`: https://www.virustotal.com/gui/file/756d6f24fa0eba885f12a8d5993db466578f3189bf7674d09b9aae9372f5e233
+release's `Setup.exe`: https://www.virustotal.com/gui/file/648c45ed01ec7c697f95e1e789790badfca6c42ed236c5d66f3bd5c4756731ac
 
 **Does DLC work?**
 Yes, when its unlock files are in the port's folder. inFAMOUS 2's DLC (the extra skins, amps and powers) is a set
