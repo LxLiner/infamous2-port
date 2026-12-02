@@ -84,8 +84,10 @@ static volatile LONG s_cfg;               /* 0 unread, 1 reading, 2 read */
 static int      s_on;
 static double   s_start_s = 0.040, s_keep_s = 0.080;
 static unsigned s_max_hitches = 200, s_period_us = 1000, s_depth = 24;
+static double   s_after_s;   /* (mainperf) PS3RECOMP_HITCHCATCH_AFTER_S: only frames that start this long after the session */
 static size_t   s_buf_bytes = 16u << 20;
 static const uint64_t s_file_cap = 256ull << 20;
+static unsigned s_sys_ms = 5;   /* (dips) PS3RECOMP_HITCHCATCH_SYS_MS: a whole-system snapshot this often while sampling */
 
 static unsigned hc_env_u(const char* name, unsigned def, unsigned lo, unsigned hi)
 {
@@ -116,6 +118,8 @@ static void hc_config(void)
     s_buf_bytes   = (size_t)hc_env_u("PS3RECOMP_HITCHCATCH_MB", 16, 1, 1024) << 20;
     s_period_us   = hc_env_u("PS3RECOMP_HITCHCATCH_PERIOD_US", 1000, 100, 100000);
     s_depth       = hc_env_u("PS3RECOMP_HITCHCATCH_DEPTH", 24, 1, HC_MAXDEPTH);
+    { const char* af = getenv("PS3RECOMP_HITCHCATCH_AFTER_S"); s_after_s = af ? atof(af) : 0.0; }   /* (mainperf) profiles of play, not the load */
+    s_sys_ms      = hc_env_u("PS3RECOMP_HITCHCATCH_SYS_MS", 5, 0, 1000);   /* (dips) SYS lines; 0 = off */
     InterlockedExchange(&s_cfg, 2);
 }
 static int hc_on(void) { if (s_cfg != 2) hc_config(); return s_on; }
@@ -667,6 +671,150 @@ static void hc_line_flush(hc_ss* ss, LONG serial)
     ss->pend = 0;
 }
 
+/* ---- (dips) whole-system snapshots during a sampled frame ---------------
+ * The 25-280 ms freezes of work/maps/dips.md D2: main runnable but given ~10% of a CPU, the rest of the game
+ * waiting for it. Without admin rights there is no context-switch trace, but NtQuerySystemInformation's process
+ * list is open to anyone: every thread's state (Running / Ready = waiting for a CPU / Waiting) and wait reason,
+ * its CPU time and context switches, and every process's CPU time and hard page faults. Every s_sys_ms while a
+ * frame is sampled the watchdog takes one and writes, at the commit:
+ *   SYS <hitch> <t_ms> idle=<ms of idle CPU since the last (cycles / TSC rate)> ready=<threads system-wide waiting for a CPU>
+ *       self=<this process's CPU ms> hf=<its hard faults> main=<state>/<wait reason>/<prio>/<context switches>/<cpu ms, 15.6 ms ticks>
+ *       ours_run=<n> ours_ready=<n>:<names> top=<other processes by CPU ms>
+ * (deltas are since the previous snapshot of the same frame; the first one has none). */
+typedef LONG (NTAPI *hc_nqsi_fn)(ULONG, PVOID, ULONG, PULONG);
+typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } hc_ustr;
+typedef struct {
+    ULONG NextEntryOffset, NumberOfThreads; LARGE_INTEGER WorkingSetPrivateSize; ULONG HardFaultCount,
+    NumberOfThreadsHighWatermark; ULONGLONG CycleTime; LARGE_INTEGER CreateTime, UserTime, KernelTime;
+    hc_ustr ImageName; LONG BasePriority; HANDLE UniqueProcessId, InheritedFromUniqueProcessId; ULONG HandleCount,
+    SessionId; ULONG_PTR UniqueProcessKey; SIZE_T PeakVirtualSize, VirtualSize; ULONG PageFaultCount;
+    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+    QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivatePageCount;
+    LARGE_INTEGER ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount,
+    WriteTransferCount, OtherTransferCount;
+} hc_spi;
+typedef struct {
+    LARGE_INTEGER KernelTime, UserTime, CreateTime; ULONG WaitTime; PVOID StartAddress;
+    HANDLE UniqueProcess, UniqueThread; LONG Priority, BasePriority; ULONG ContextSwitches, ThreadState, WaitReason;
+} hc_sti;
+static hc_nqsi_fn s_nqsi;
+static uint8_t*   s_sysq;            /* the snapshot */
+static ULONG      s_sysq_cap;
+static char*      s_syslines;        /* this frame's SYS lines */
+static size_t     s_sysn;
+#define HC_SYS_LINES_CAP (256u * 1024u)
+#define HC_SYS_PIDS 4096u
+static struct { DWORD pid; uint64_t t; } s_sys_prev[HC_SYS_PIDS], s_sys_cur[HC_SYS_PIDS];
+static int      s_sys_have;
+static uint64_t s_sys_idle, s_sys_self_t, s_sys_main_cpu; static ULONG s_sys_main_cs, s_sys_hf;
+static double   s_sys_last;
+static uint64_t hc_sys_get(DWORD pid, int* found)
+{
+    for (uint32_t i = (pid * 2654435761u) & (HC_SYS_PIDS - 1u), k = 0; k < HC_SYS_PIDS; i = (i + 1u) & (HC_SYS_PIDS - 1u), k++) {
+        if (s_sys_prev[i].pid == pid && (pid || s_sys_prev[i].t)) { *found = 1; return s_sys_prev[i].t; }
+        if (!s_sys_prev[i].pid && !s_sys_prev[i].t) break;
+    }
+    *found = 0; return 0;
+}
+static void hc_sys_put(DWORD pid, uint64_t t)
+{
+    uint32_t i = (pid * 2654435761u) & (HC_SYS_PIDS - 1u);
+    for (uint32_t k = 0; k < HC_SYS_PIDS && (s_sys_cur[i].pid || s_sys_cur[i].t); k++) i = (i + 1u) & (HC_SYS_PIDS - 1u);
+    s_sys_cur[i].pid = pid; s_sys_cur[i].t = t ? t : 1;
+}
+static const char* hc_slot_name_of(DWORD tid)
+{
+    for (int i = 0; i < HC_SLOTS; i++)
+        if (__atomic_load_n(&s_slot[i].state, __ATOMIC_ACQUIRE) == HC_LIVE && s_slot[i].tid == tid) return s_slot[i].name;
+    return NULL;
+}
+static void hc_sys_snapshot(double st, double now)
+{
+    if (!s_sys_ms || !s_syslines) return;
+    if (!s_nqsi) s_nqsi = (hc_nqsi_fn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    if (!s_nqsi) return;
+    for (int tries = 0; tries < 4; tries++) {
+        ULONG need = 0;
+        if (s_sysq && s_nqsi(5 /* SystemProcessInformation */, s_sysq, s_sysq_cap, &need) >= 0) break;
+        if (tries == 3) return;
+        free(s_sysq);
+        s_sysq_cap = (need ? need : (1u << 20)) * 2u;
+        s_sysq = (uint8_t*)malloc(s_sysq_cap);
+        if (!s_sysq) { s_sysq_cap = 0; return; }
+    }
+    DWORD main_tid = 0;
+    for (int i = 0; i < HC_SLOTS; i++)
+        if (__atomic_load_n(&s_slot[i].state, __ATOMIC_ACQUIRE) == HC_LIVE && s_slot[i].kind == PS3_HC_PPU && s_slot[i].id == 1)
+            main_tid = s_slot[i].tid;
+    const DWORD self = GetCurrentProcessId();
+    memset(s_sys_cur, 0, sizeof s_sys_cur);
+    uint64_t idle = 0, self_t = 0, main_t = 0; ULONG main_cs = 0, main_state = 99, main_wr = 99, hf = 0; LONG main_prio = 0;
+    unsigned ready = 0, ours_run = 0, ours_ready = 0;
+    char rnames[160]; size_t rn = 0; rnames[0] = 0;
+    struct { DWORD pid; uint64_t d; char name[24]; } top[5]; memset(top, 0, sizeof top);
+    for (size_t off = 0;;) {
+        const hc_spi* p = (const hc_spi*)(s_sysq + off);
+        const DWORD pid = (DWORD)(ULONG_PTR)p->UniqueProcessId;
+        const uint64_t t = (uint64_t)p->CycleTime;   /* cycles: exact (the 100 ns times move per 15.6 ms tick) */
+        const hc_sti* th = (const hc_sti*)(p + 1);
+        if (pid == 0) idle = t;
+        for (ULONG k = 0; k < p->NumberOfThreads; k++) {
+            if (th[k].ThreadState == 1 /* Ready */ || th[k].ThreadState == 7 /* DeferredReady */) ready++;
+            if (pid != self) continue;
+            const DWORD tid = (DWORD)(ULONG_PTR)th[k].UniqueThread;
+            if (tid == main_tid) {
+                main_state = th[k].ThreadState; main_wr = th[k].WaitReason; main_prio = th[k].Priority;
+                main_cs = th[k].ContextSwitches;
+                main_t = (uint64_t)th[k].UserTime.QuadPart + (uint64_t)th[k].KernelTime.QuadPart;
+            } else if (th[k].ThreadState == 2) ours_run++;
+            else if (th[k].ThreadState == 1 || th[k].ThreadState == 7) {
+                ours_ready++;
+                const char* nm = hc_slot_name_of(tid);
+                if (rn + 26 < sizeof rnames)
+                    rn += (size_t)snprintf(rnames + rn, sizeof rnames - rn, "%s%.20s", rn ? "," : "", nm ? nm : "?");
+            }
+        }
+        if (pid == self) { self_t = t; hf = p->HardFaultCount; }
+        else if (pid) {
+            hc_sys_put(pid, t);
+            int found = 0;
+            const uint64_t pt = hc_sys_get(pid, &found);
+            const uint64_t d = (found && s_sys_have && t > pt) ? t - pt : 0;
+            if (d) {
+                int at = 5;
+                while (at > 0 && top[at - 1].d < d) at--;
+                if (at < 5) {
+                    memmove(&top[at + 1], &top[at], (size_t)(4 - at) * sizeof top[0]);
+                    top[at].pid = pid; top[at].d = d;
+                    hc_utf8(p->ImageName.Buffer ? p->ImageName.Buffer : L"?", top[at].name, (int)sizeof top[at].name);
+                }
+            }
+        }
+        if (!p->NextEntryOffset) break;
+        off += p->NextEntryOffset;
+    }
+    const double cyc2ms = s_tsc_hz > 0.0 ? 1000.0 / s_tsc_hz : 0.0;
+    static const char* const stn[] = { "init", "READY", "RUN", "standby", "term", "wait", "trans", "dready", "gate", "swap" };
+    char tops[200]; size_t tn = 0; tops[0] = 0;
+    for (int i = 0; i < 5 && top[i].d; i++)
+        tn += (size_t)snprintf(tops + tn, sizeof tops - tn, "%s%s:%.1f", i ? "," : "", top[i].name, top[i].d * cyc2ms);
+    if (s_sysn + 512 < HC_SYS_LINES_CAP) {
+        const int have = s_sys_have;
+        s_sysn += (size_t)snprintf(s_syslines + s_sysn, HC_SYS_LINES_CAP - s_sysn,
+            "\t%.2f\tidle=%.1f\tready=%u\tself=%.1f\thf=%lu\tmain=%s/%lu/%ld/%lu/%.1f\tours_run=%u\tours_ready=%u:%s\ttop=%s\n",
+            (now - st) * 1000.0, have ? (idle - s_sys_idle) * cyc2ms : -1.0, ready,
+            have ? (self_t - s_sys_self_t) * cyc2ms : -1.0, (unsigned long)(have ? hf - s_sys_hf : 0),
+            main_state < 10 ? stn[main_state] : "?", (unsigned long)main_wr, (long)main_prio,
+            (unsigned long)(have ? main_cs - s_sys_main_cs : 0), have ? (main_t - s_sys_main_cpu) / 1e4 : -1.0,
+            ours_run, ours_ready, rn ? rnames : "-", tn ? tops : "-");
+    }
+    memcpy(s_sys_prev, s_sys_cur, sizeof s_sys_prev);   /* the next snapshot's base */
+    s_sys_main_cpu = main_t;
+    s_sys_idle = idle; s_sys_self_t = self_t; s_sys_main_cs = main_cs; s_sys_hf = hf;
+    s_sys_have = 1;
+    s_sys_last = now;
+}
+
 static void hc_commit(double st, double end, double first)
 {
     const uint64_t w0 = hc_ns();
@@ -682,6 +830,12 @@ static void hc_commit(double st, double end, double first)
         hc_out("THREAD\t%ld\t%s\t%u\t%lu\t%s\n", (long)ss->serial,
                s->kind == PS3_HC_SPU ? "SPU" : s->kind == PS3_HC_PPU ? "PPU" : "RSX",
                s->id, (unsigned long)s->tid, s->name);
+    }
+    for (size_t a = 0; a < s_sysn; ) {   /* (dips) the whole-system snapshots, in order */
+        const char* nl = (const char*)memchr(s_syslines + a, '\n', s_sysn - a);
+        const size_t len = nl ? (size_t)(nl - (s_syslines + a)) : s_sysn - a;
+        hc_out("SYS\t%u%.*s\n", s_kept, (int)len, s_syslines + a);
+        a += len + 1;
     }
     s_node_gen++; s_nnodes = 0; s_nodes_full = 0;
     if (!s_node_gen) s_node_gen = 1;
@@ -747,6 +901,8 @@ static void hc_sample_frame(double st)
     const double period = s_period_us / 1e6;
     double next = hc_now();
     int sampling = 1;
+    s_sysn = 0; s_sys_have = 0; s_sys_last = 0.0;   /* (dips) */
+    if (s_sys_ms && !s_syslines) s_syslines = (char*)malloc(HC_SYS_LINES_CAP);
     while (hc_frame_start() == st) {
         const double now = hc_now();
         if (sampling && (now - st > HC_MAX_SAMPLE_S || (s_f_cut & 1))) {
@@ -755,6 +911,7 @@ static void hc_sample_frame(double st)
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
         if (sampling) {
+            if (s_sys_ms && (now - s_sys_last) * 1000.0 >= (double)s_sys_ms) hc_sys_snapshot(st, now);
             hc_pass(st, now);
             next += period;
             const double after = hc_now();
@@ -764,6 +921,7 @@ static void hc_sample_frame(double st)
             hc_wait_us(10000.0);
         }
     }
+    if (s_sys_have) hc_sys_snapshot(st, hc_now());   /* (dips) the frame's last stretch */
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     const double end = hc_frame_end(st);
     if (end - st >= s_keep_s && s_kept < s_max_hitches && s_st.bytes_written < s_file_cap)
@@ -837,6 +995,7 @@ static DWORD WINAPI hc_main(LPVOID p)
         const double age = hc_now() - st;
         if (age < s_start_s) { hc_wait_us((s_start_s - age) * 1e6 + 100.0); continue; }
         if (s_kept >= s_max_hitches || s_st.bytes_written >= s_file_cap) { done = st; continue; }
+        if (st - s_t0 < s_after_s) { done = st; hc_wait_us(20000.0); continue; }   /* (mainperf) _AFTER_S */
         hc_sample_frame(st);
         done = st;
     }

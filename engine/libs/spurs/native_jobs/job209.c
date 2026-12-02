@@ -60,7 +60,7 @@ static uint32_t rsq_estimate(uint32_t d2)
 }
 
 #if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2,fma,sse4.1,bmi,bmi2,popcnt"))), apply_to = function)
+NJ_TARGET_PUSH
 #endif
 
 /* the distance d from d2 (0x45A4..0x45BC): y = fi(frsqest(d2)), one Newton step (fm, fnms, fma: host floats
@@ -72,7 +72,7 @@ static uint32_t dist_from_d2(uint32_t d2)
     const F4 y = F4W(yw, 0, 0, 0);
     const F4 r19 = FMUL(y, y);
     const F4 r18 = FMUL(y, F4W(FH, 0, 0, 0));
-    const F4 r16 = _mm_fnmadd_ps(v, r19, F4W(F1, 0, 0, 0));   /* 1 - d2 * y^2, one rounding */
+    const F4 r16 = FNMA_(v, r19, F4W(F1, 0, 0, 0));   /* 1 - d2 * y^2, one rounding */
     const F4 r14 = FMA_(r16, r18, y);
     return FLANE(FMUL(r14, v), 0);
 }

@@ -113,6 +113,8 @@ int  vk_overlay_event(const void* sdl_event);
 /* A notice in a corner for a few seconds (any thread). */
 void vk_overlay_notice(const char* text);
 void vk_overlay_notice_for(const char* text, double secs);   /* shown for secs seconds */
+/* (shader064) replaces the newest notice when it starts with `key` (a progress line), else a new one */
+void vk_overlay_notice_update(const char* key, const char* text, double secs);
 
 /* rsx_vulkan_backend.c: the window is full screen (SDL fullscreen, or the capture-friendly borderless one) */
 int vk_backend_window_full(void);
@@ -136,6 +138,9 @@ int  vk_overlay_lowend_auto(unsigned vram_mb, int integrated, const char* gpu_na
 
 /* Window teardown (device alive and idle): frees everything. */
 void vk_overlay_shutdown(void);
+
+/* The settings file again, once main has set the launcher's variables (a start with no arguments, GitHub #121). */
+void vk_overlay_settings_after_start(void);
 
 #ifdef __cplusplus
 }

@@ -64,8 +64,13 @@ static inline void spu_arch_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST
  * twin step for step, and the same tests compare it with the exact reference
  * (tests/test_spu_float_lean.c, test_spu_int_neon.c, test_spu_cflt_fast.c, test_spu_fi_neon.c).
  * SPU_SCALAR_HELPERS keeps the scalar forms (A/B). They assume the default MXCSR (round to
- * nearest, no FTZ/DAZ), as the NEON forms assume the default FPCR. */
-#if !defined(__ARM_NEON) && defined(__AVX2__) && !defined(SPU_SCALAR_HELPERS)
+ * nearest, no FTZ/DAZ), as the NEON forms assume the default FPCR.
+ * (cpu-compat, 2026-11-30) The game module built for x86-64-v2 (no AVX: tools/build_module.py --isa v2)
+ * takes these forms too, at SSE4.1: the fused multiply-add under the RZ MXCSR is spu__xfma_rz's
+ * double form, the 256-bit cold fix-ups take the per-lane integer path (PS3_SPU_RZ_VSLOW=0's), and the
+ * non-RZ lean fm/fma (never compiled in an SPU_FLOAT_RZ_ONLY module) their exact scalar lanes. The
+ * engine (SSE4.1, no PS3_GAME_MODULE) keeps the scalar forms, as before. */
+#if !defined(__ARM_NEON) && (defined(__AVX2__) || (defined(__SSE4_1__) && defined(PS3_GAME_MODULE))) && !defined(SPU_SCALAR_HELPERS)
 #define SPU_X86_SIMD 1
 #include <immintrin.h>
 #define SPU__X_INLINE static inline __attribute__((always_inline))
@@ -1080,6 +1085,31 @@ SPU__NV_INLINE u128 spu_fcmeq_lean(u128 a, u128 b) { return spu__nv_u128(vceqq_u
 SPU__X_INLINE __m128i spu__xflush(__m128i x) {
     return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128()), x);
 }
+/* SPU__XW: the four-lanes-of-double forms (AVX2). Without (the x86-64-v2 module) their callers take
+ * the exact per-lane forms instead: same bits, cold or non-RZ paths only. */
+#if defined(__AVX2__)
+#define SPU__XW 1
+#else
+#define SPU__XW 0
+#endif
+/* a*b + c with one truncation, under the RZ MXCSR (round toward zero, FTZ, DAZ) only. Without FMA3:
+ * in double, two lanes at a time. The product of two 24-bit significands is exact in double; the RZ
+ * double add gives trunc53(a*b + c); trunc24(trunc53(v)) = trunc24(v), so the RZ narrowing is the one
+ * truncation of the exact value -- what vfmadd gives in this mode. A result below 2^-126 is below it
+ * after either truncation, so FTZ flushes the same lanes; Inf/NaN/overflow lanes leave the range check
+ * as they do with vfmadd (spu__xrz_out), and DAZ reads a denormal operand as 0 in cvtps2pd as in
+ * vfmadd. No double is ever denormal (products >= 2^-252). */
+SPU__X_INLINE __m128 spu__xfma_rz(__m128 x, __m128 y, __m128 z) {
+#if defined(__FMA__)
+    return _mm_fmadd_ps(x, y, z);
+#else
+    const __m128 xh = _mm_movehl_ps(x, x), yh = _mm_movehl_ps(y, y), zh = _mm_movehl_ps(z, z);
+    const __m128d lo = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(x), _mm_cvtps_pd(y)), _mm_cvtps_pd(z));
+    const __m128d hi = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(xh), _mm_cvtps_pd(yh)), _mm_cvtps_pd(zh));
+    return _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi));
+#endif
+}
+#if SPU__XW
 SPU__X_INLINE __m256d spu__xabs(__m256d d) { return _mm256_andnot_pd(_mm256_set1_pd(-0.0), d); }
 SPU__X_INLINE int spu__xrange(__m256d d) {           /* all four |d| < 2^128 (false for Inf/NaN) */
     return _mm256_movemask_pd(_mm256_cmp_pd(spu__xabs(d), _mm256_set1_pd(0x1p128), _CMP_LT_OQ)) == 0xF;
@@ -1090,6 +1120,7 @@ SPU__X_INLINE __m128i spu__xnarrow(__m256d d) {
     const __m256d tiny = _mm256_cmp_pd(spu__xabs(t), _mm256_set1_pd(0x1p-126), _CMP_LT_OQ);
     return spu__xflush(_mm_castps_si128(_mm256_cvtpd_ps(_mm256_andnot_pd(tiny, t))));
 }
+#endif
 SPU__X_SLOW u128 spu__xln_fa_slow(u128 a, u128 b, uint32_t negb) {
     u128 r; for (int i = 0; i < 4; i++) r._u32[i] = spu__fa_lane(a._u32[i], b._u32[i] ^ negb); return r;
 }
@@ -1133,6 +1164,7 @@ static inline int spu__rz_vslow_on(void) {                  /* read once; only c
     }
     return v;
 }
+#if SPU__XW
 SPU__X_INLINE __m256d spu__xw_wide(__m128i x) {            /* SPU single -> the same value as a double */
     const __m256i q = _mm256_cvtepu32_epi64(x);
     const __m256i e = _mm256_and_si256(_mm256_srli_epi64(q, 23), _mm256_set1_epi64x(0xFF));
@@ -1153,23 +1185,30 @@ SPU__X_INLINE __m128i spu__xw_narrow(__m256d v) {          /* truncated, saturat
     r = _mm256_andnot_si256(_mm256_cmpgt_epi64(_mm256_set1_epi64x(1), b), r);
     return _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(r, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7)));
 }
+#endif
 static __attribute__((noinline, cold, SPU__X_PUREATTR)) __m128i SPU__X_VC spu__xv_fa_slow(__m128i a, __m128i b, uint32_t negb) {
+#if SPU__XW
     if (__builtin_expect(spu__rz_vslow_on(), 1))
         return spu__xw_narrow(_mm256_add_pd(spu__xw_wide(a), spu__xw_wide(_mm_xor_si128(b, _mm_set1_epi32((int)negb)))));
+#endif
     u128 x, y; _mm_storeu_si128((__m128i*)x._u8, a); _mm_storeu_si128((__m128i*)y._u8, b);
     return spu__xl(spu__xln_fa_slow(x, y, negb));
 }
 static __attribute__((noinline, cold, SPU__X_PUREATTR)) __m128i SPU__X_VC spu__xv_fm_slow(__m128i a, __m128i b) {
+#if SPU__XW
     if (__builtin_expect(spu__rz_vslow_on(), 1))
         return spu__xw_narrow(_mm256_mul_pd(spu__xw_wide(a), spu__xw_wide(b)));
+#endif
     u128 x, y; _mm_storeu_si128((__m128i*)x._u8, a); _mm_storeu_si128((__m128i*)y._u8, b);
     return spu__xl(spu__xln_fm_slow(x, y));
 }
 static __attribute__((noinline, cold, SPU__X_PUREATTR)) __m128i SPU__X_VC spu__xv_fma_slow(__m128i a, __m128i b, __m128i c, uint32_t negp, uint32_t negc) {
+#if SPU__XW
     if (__builtin_expect(spu__rz_vslow_on(), 1))
         return spu__xw_narrow(_mm256_add_pd(_mm256_mul_pd(spu__xw_wide(_mm_xor_si128(a, _mm_set1_epi32((int)negp))),
                                                           spu__xw_wide(b)),
                                             spu__xw_wide(_mm_xor_si128(c, _mm_set1_epi32((int)negc)))));
+#endif
     u128 x, y, z; _mm_storeu_si128((__m128i*)x._u8, a); _mm_storeu_si128((__m128i*)y._u8, b); _mm_storeu_si128((__m128i*)z._u8, c);
     return spu__xl(spu__xln_fma_slow(x, y, z, negp, negc));
 }
@@ -1188,12 +1227,19 @@ SPU__X_INLINE u128 spu__xln_fa(u128 a, u128 b, uint32_t negb) {
     return spu__xs(spu__xflush(_mm_add_epi32(su, away)));
 }
 SPU__X_INLINE u128 spu__xln_fm(u128 a, u128 b) {
+#if !SPU__XW
+    return spu__xln_fm_slow(a, b);
+#else
     const __m256d p = _mm256_mul_pd(_mm256_cvtps_pd(_mm_castsi128_ps(spu__xflush(spu__xl(a)))),
                                     _mm256_cvtps_pd(_mm_castsi128_ps(spu__xflush(spu__xl(b)))));
     if (__builtin_expect(!spu__xrange(p), 0)) return spu__xln_fm_slow(a, b);
     return spu__xs(spu__xnarrow(p));
+#endif
 }
 SPU__X_INLINE u128 spu__xln_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
+#if !SPU__XW
+    return spu__xln_fma_slow(a, b, c, negp, negc);
+#else
     const __m256d x = _mm256_cvtps_pd(_mm_castsi128_ps(_mm_xor_si128(spu__xflush(spu__xl(a)), _mm_set1_epi32((int)negp))));
     const __m256d y = _mm256_cvtps_pd(_mm_castsi128_ps(spu__xflush(spu__xl(b))));
     const __m256d z = _mm256_cvtps_pd(_mm_castsi128_ps(_mm_xor_si128(spu__xflush(spu__xl(c)), _mm_set1_epi32((int)negc))));
@@ -1205,6 +1251,7 @@ SPU__X_INLINE u128 spu__xln_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
     const __m256i t0 = _mm256_add_epi64(_mm256_castpd_si256(s),
                                         _mm256_castpd_si256(_mm256_cmp_pd(_mm256_mul_pd(e, s), _mm256_setzero_pd(), _CMP_LT_OQ)));
     return spu__xs(spu__xnarrow(_mm256_castsi256_pd(t0)));
+#endif
 }
 /* ---- SPU_FLOAT_RZ: the same ops native, in MXCSR's round toward zero with FTZ and DAZ ----
  * That mode IS the SPU's single precision for every ordinary result: the host op truncates
@@ -1269,7 +1316,7 @@ SPU__X_INLINE u128 spu__xrz_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
     const __m128 y = _mm_castsi128_ps(spu__xl(b));
     const __m128 z = _mm_castsi128_ps(_mm_xor_si128(spu__xl(c), _mm_set1_epi32((int)negc)));
     __asm__("" : "+x"(x));
-    int ok; __m128i r = spu__xrz_out(_mm_castps_si128(_mm_fmadd_ps(x, y, z)), &ok);
+    int ok; __m128i r = spu__xrz_out(_mm_castps_si128(spu__xfma_rz(x, y, z)), &ok);
     if (__builtin_expect(!ok, 0)) r = spu__xv_fma_slow(spu__xl(a), spu__xl(b), spu__xl(c), negp, negc);
     return SPU__XRZ_CHECK(spu__xs(r), 2, a, b, c, negp, negc);
 }
@@ -1457,7 +1504,12 @@ SPU__X_INLINE u128 spu__xcg_cuflt(u128 a, int i8) {
     __m128i v = spu__xl(a);
     __asm__("" : "+x"(v));
     const __m128i big = _mm_srli_epi32(v, 31);                         /* 1 where v >= 2^31 */
-    const __m128i fb = _mm_add_epi32(_mm_castps_si128(_mm_cvtepi32_ps(_mm_srlv_epi32(v, big))),
+#if defined(__AVX2__)
+    const __m128i vs = _mm_srlv_epi32(v, big);
+#else
+    const __m128i vs = _mm_blendv_epi8(v, _mm_srli_epi32(v, 1), _mm_srai_epi32(v, 31));   /* v >> big, big 0/1 */
+#endif
+    const __m128i fb = _mm_add_epi32(_mm_castps_si128(_mm_cvtepi32_ps(vs)),
                                      _mm_slli_epi32(big, 23));
     return spu__xs(spu__xcg_cvt_scale(fb, scale));
 }
@@ -1534,7 +1586,7 @@ SPU__X_INLINE u128 spu__xsp_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
     const __m128 y = _mm_castsi128_ps(spu__xl(b));
     const __m128 z = _mm_castsi128_ps(_mm_xor_si128(spu__xl(c), _mm_set1_epi32((int)negc)));
     __asm__("" : "+x"(x));
-    return spu__xs(spu__xsp_out(_mm_castps_si128(_mm_fmadd_ps(x, y, z)), acc));
+    return spu__xs(spu__xsp_out(_mm_castps_si128(spu__xfma_rz(x, y, z)), acc));
 }
 /* not under SPU__RZ_ON (SPU_FLOAT_RZ=0 in a build without SPU_FLOAT_RZ_ONLY): the per-op form,
  * exact, the accumulator untouched */
@@ -2075,8 +2127,10 @@ static inline u128 spu_cdd_pos(int pos) {
     for(int k=0;k<8;k++) r._u8[SPU_W(p+k)] = (uint8_t)k;   /* a SPU bytes 0..7 (preferred dword) */
     return r;
 }
+#if !(SPU_X86_SIMD && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT) && !defined(SPU_GC_REF))
 static inline u128 spu_cbd(u128 a, int i7){ return spu_cbd_pos((int)a._u32[0]+i7); }
 static inline u128 spu_chd(u128 a, int i7){ return spu_chd_pos((int)a._u32[0]+i7); }
+#endif
 static inline u128 spu_cwd_ref(u128 a, int i7){ return spu_cwd_pos((int)a._u32[0]+i7); }
 #if defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
 static inline u128 spu_cwd(u128 a, int i7) {
@@ -2092,11 +2146,50 @@ static inline u128 spu_cwd(u128 a, int i7) {
 #else
 static inline u128 spu_cwd(u128 a, int i7) { return spu_cwd_ref(a, i7); }
 #endif
+#if SPU_X86_SIMD && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT) && !defined(SPU_GC_REF)
+/* (deck-perf) The other generate-controls the same way as spu_cwd above: one compare and one blend in
+ * registers. The *_pos forms write 16 bytes and then one or two bytes at a run-time index into a stack
+ * u128 and read it back whole -- a store-forwarding stall on every call (job 211's hottest instructions
+ * sat right behind spu_chd's byte stores). Host layout: SPU word w is host u32 lane w with SPU byte 0 as
+ * its top byte (SPU_W), so the base control is the words 0x10111213.. and
+ *   cbd: SPU byte p              -> host byte SPU_W(p)              = 0x03
+ *   chd: SPU bytes p, p+1 (p even) -> host u16 lane (p >> 1) ^ 1     = 0x0203
+ *   cwd: SPU bytes p..p+3          -> host u32 lane p >> 2           = 0x00010203
+ *   cdd: SPU bytes p..p+7          -> host u64 lane p >> 3           = 0x04050607'00010203
+ * Bit-identical to the *_pos forms for every position (engine/tests/test_spu_gencontrol.c);
+ * -DSPU_GC_REF builds the byte forms. */
+#define SPU__XGC_BASE _mm_setr_epi32(0x10111213, 0x14151617, 0x18191A1B, 0x1C1D1E1F)
+static inline u128 spu__xgc_b(uint32_t pos) {
+    const __m128i m = _mm_cmpeq_epi8(_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+                                     _mm_set1_epi8((char)SPU_W(pos & 0xFu)));
+    return spu__xs(_mm_blendv_epi8(SPU__XGC_BASE, _mm_set1_epi8(0x03), m));
+}
+static inline u128 spu__xgc_h(uint32_t pos) {
+    const __m128i m = _mm_cmpeq_epi16(_mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7), _mm_set1_epi16((short)(((pos & 0xEu) >> 1) ^ 1u)));
+    return spu__xs(_mm_blendv_epi8(SPU__XGC_BASE, _mm_set1_epi16(0x0203), m));
+}
+static inline u128 spu__xgc_w(uint32_t pos) {
+    const __m128i m = _mm_cmpeq_epi32(_mm_setr_epi32(0, 1, 2, 3), _mm_set1_epi32((int)((pos >> 2) & 3u)));
+    return spu__xs(_mm_blendv_epi8(SPU__XGC_BASE, _mm_set1_epi32(0x00010203), m));
+}
+static inline u128 spu__xgc_d(uint32_t pos) {
+    const __m128i m = _mm_cmpeq_epi64(_mm_setr_epi32(0, 0, 1, 0), _mm_set1_epi64x((long long)((pos >> 3) & 1u)));
+    return spu__xs(_mm_blendv_epi8(SPU__XGC_BASE, _mm_set1_epi64x(0x0405060700010203ll), m));
+}
+static inline u128 spu_cbd(u128 a, int i7){ return spu__xgc_b(a._u32[0] + (uint32_t)i7); }
+static inline u128 spu_chd(u128 a, int i7){ return spu__xgc_h(a._u32[0] + (uint32_t)i7); }
+static inline u128 spu_cdd(u128 a, int i7){ return spu__xgc_d(a._u32[0] + (uint32_t)i7); }
+static inline u128 spu_cbx(u128 a, u128 b){ return spu__xgc_b(a._u32[0] + b._u32[0]); }
+static inline u128 spu_chx(u128 a, u128 b){ return spu__xgc_h(a._u32[0] + b._u32[0]); }
+static inline u128 spu_cwx(u128 a, u128 b){ return spu__xgc_w(a._u32[0] + b._u32[0]); }
+static inline u128 spu_cdx(u128 a, u128 b){ return spu__xgc_d(a._u32[0] + b._u32[0]); }
+#else
 static inline u128 spu_cdd(u128 a, int i7){ return spu_cdd_pos((int)a._u32[0]+i7); }
 static inline u128 spu_cbx(u128 a, u128 b){ return spu_cbd_pos((int)(a._u32[0]+b._u32[0])); }
 static inline u128 spu_chx(u128 a, u128 b){ return spu_chd_pos((int)(a._u32[0]+b._u32[0])); }
 static inline u128 spu_cwx(u128 a, u128 b){ return spu_cwd_pos((int)(a._u32[0]+b._u32[0])); }
 static inline u128 spu_cdx(u128 a, u128 b){ return spu_cdd_pos((int)(a._u32[0]+b._u32[0])); }
+#endif
 
 /* ---- Phase 3: rotate-and-mask family ---- */
 static inline u128 spu_rotm_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=(0-b._u32[i])&0x3F; r._u32[i]=(sh>31)?0:(a._u32[i]>>sh); } return r; }

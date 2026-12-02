@@ -36,11 +36,17 @@
 /* File names, next to the engine exe (PS3_GAME_MODULE=<path> overrides). */
 #if defined(_WIN32)
 #  define PS3_MODULE_FILE "Infamous2Game.dll"
+#  define PS3_MODULE_FILE_V2 "Infamous2Game_v2.dll"
 #elif defined(__APPLE__)
 #  define PS3_MODULE_FILE "libInfamous2Game.dylib"
+#  define PS3_MODULE_FILE_V2 "libInfamous2Game_v2.dylib"
 #else
 #  define PS3_MODULE_FILE "libInfamous2Game.so"
+#  define PS3_MODULE_FILE_V2 "libInfamous2Game_v2.so"
 #endif
+/* PS3_MODULE_FILE is built for x86-64-v3 (AVX2/FMA3), PS3_MODULE_FILE_V2 for x86-64-v2 (no AVX:
+ * tools/build_module.py --isa v2). The engine picks by cpuid (ps3emu/ps3_cpu.h); PS3_MODULE_ISA=v2
+ * takes the v2 file on any processor (tests). (cpu-compat, 2026-11-30) */
 #define PS3_MODULE_ENTRY "ps3_game_module"
 
 /* The shared state (see 3 above). PS3_MODULE_VARS(R, C): R(type, name, dims) = the module's
@@ -118,7 +124,8 @@ typedef int  (*ps3_mv_put_rsx_hook_fn)(uint32_t ea, uint32_t size);  /* g_spu_pu
     F(spu_overlay_register_sig) F(spu_patch_find) F(spu_patch_register) F(spu_rchcnt) F(spu_rdch) \
     F(spu_rdch_raw) F(spu_register_function) F(spu_register_stack_reset_entry) \
     F(spu_resident_slot_stale) F(spu_stop) F(spu_workload_register_img) F(spu_wrch) \
-    F(spu_wrch_cmd_fast) F(spu_wrch_raw) F(spu_wrch_tagupd_fast)
+    F(spu_wrch_cmd_fast) F(spu_wrch_raw) F(spu_wrch_tagupd_fast) \
+    F(rsx_pcr_list_submit) F(rsx_pcr_lists_on)
 /* What the module has from the C library and the OS (Windows: the engine's own; see
  * ps3_module_libc.c, which also names any extra the shim headers declare). */
 #define PS3_MODULE_LIBC(F) \

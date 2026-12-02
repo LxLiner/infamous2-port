@@ -1,0 +1,7 @@
+The *.h and *_pass.glsl files, ffx_fsr2_maximum_bias.h and LICENSE.txt: AMD FidelityFX
+Super Resolution 2.2.1 (MIT), unmodified, from github.com/GPUOpen-Effects/FidelityFX-FSR2
+at tag v2.2.1 (commit 1680d1e), src/ffx-fsr2-api/shaders/ and src/ffx-fsr2-api/.
+ffx_fsr2_glsl.h is generated from them by engine/tools/gen_fsr2_header.py.
+The toolkit's own Vulkan dispatcher (engine/libs/video/vk_fsr2.inc) replaces AMD's
+ffx_fsr2.cpp + Vulkan backend (which need precompiled shader blobs from a Windows-only
+tool) and follows ffx_fsr2.cpp's resource table, constants and pass order.

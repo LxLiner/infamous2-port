@@ -7,6 +7,8 @@
 #include "../../runtime/spu/spu_coherency.h"
 #include "../../runtime/spu/spu_dma.h"
 #include "../../runtime/platform/win32_compat.h"
+#include "../../include/ps3emu/ps3_settings.h"   /* PS3_NATIVE_CULL live (tests) */
+#include "../../include/ps3emu/ps3_cpu.h"        /* the native cull jobs are AVX2/FMA code */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,17 +19,35 @@ extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
 
 /* ---- the registry ------------------------------------------------------------------------------ */
 extern const wws_nmod wws_nmod_210, wws_nmod_208, wws_nmod_209, wws_nmod_212;
-static const wws_nmod* const s_mods[] = { &wws_nmod_210, &wws_nmod_208, &wws_nmod_209, &wws_nmod_212 };
+extern const wws_nmod wws_nmod_210_v2, wws_nmod_208_v2, wws_nmod_209_v2;   /* native_jobs/job2xx_v2.c: no AVX2 */
+static const wws_nmod* const s_mods_v3[] = { &wws_nmod_210, &wws_nmod_208, &wws_nmod_209, &wws_nmod_212 };
+static const wws_nmod* const s_mods_v2[] = { &wws_nmod_210_v2, &wws_nmod_208_v2, &wws_nmod_209_v2, &wws_nmod_212 };
+/* (cpu-compat, 2026-11-30) the AVX2 + FMA3 builds of the jobs, or their SSE4.1 builds (same results) */
+#define s_mods (ps3_cpu_has_v3() ? s_mods_v3 : s_mods_v2)
+#define S_MODS_N (sizeof s_mods_v3 / sizeof s_mods_v3[0])
+_Static_assert(sizeof s_mods_v3 == sizeof s_mods_v2, "the two job tables differ");
 
 const wws_nmod* wws_nmod_find(int module)
 {
-    for (size_t i = 0; i < sizeof s_mods / sizeof s_mods[0]; i++)
+    for (size_t i = 0; i < S_MODS_N; i++)
         if (s_mods[i]->module == module && s_mods[i]->run) return s_mods[i];
     return NULL;
 }
 
+volatile uint32_t g_wws_cull_room[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+
 static int s_mode = -1, s_stats = 1;
 static unsigned char s_on[256];
+/* PS3_NATIVE_CULL=0|1|2 while the game runs (ps3_settings.h; tests: verify mode for a part of a run). The module
+ * list stays the start's. */
+static int mode_apply(const char* v)
+{
+    if (!v || (v[0] != '0' && v[0] != '1' && v[0] != '2') || v[1]) return 0;
+    if (__atomic_load_n(&s_mode, __ATOMIC_ACQUIRE) < 0) return 0;   /* not started: cfg reads the variable */
+    __atomic_store_n(&s_mode, v[0] - '0', __ATOMIC_RELEASE);
+    fprintf(stderr, "[ncull] PS3_NATIVE_CULL=%s from now on\n", v);
+    return 1;
+}
 static void cfg(void)
 {
     const char* e = getenv("PS3_NATIVE_CULL");
@@ -51,9 +71,13 @@ static void cfg(void)
     }
     const char* st = getenv("PS3_NATIVE_CULL_STATS");
     s_stats = !(st && *st == '0');
+    if (!ps3_cpu_has_v3())
+        fprintf(stderr, "[ncull] this processor has no %s: the SSE4.1 builds of the native job modules\n",
+                ps3_cpu_get()->missing_v3[0] ? ps3_cpu_get()->missing_v3 : "AVX2 (PS3_CPU_LEVEL)");
     __atomic_store_n(&s_mode, mode, __ATOMIC_RELEASE);
+    ps3_setting_register("PS3_NATIVE_CULL", mode_apply);
     char list[200] = ""; int n = 0;
-    for (size_t i = 0; i < sizeof s_mods / sizeof s_mods[0]; i++)
+    for (size_t i = 0; i < S_MODS_N; i++)
         if (s_mods[i]->run && s_on[s_mods[i]->module])
             n += snprintf(list + n, sizeof list - (size_t)n, " %d", s_mods[i]->module);
     fprintf(stderr, "[ncull] native job modules (PS3_NATIVE_CULL=%s): %s%s\n", e && *e ? e : "1 (default)",
@@ -189,7 +213,7 @@ static uint32_t c_atomic_add(wws_njob* nj, uint32_t ea, uint32_t v)
 /* ---- stats ------------------------------------------------------------------------------------- */
 typedef struct mstat {
     volatile uint64_t jobs, ns, fb, why[32], cmp, bad, nat_ns, lift_ns, bad_code[8];
-    volatile long warned;     /* first occurrence of each reason (bits) */
+    volatile unsigned warned; /* first occurrence of each reason (bits; unsigned: 1 << 31 in a 32-bit Windows long overflowed) */
 } mstat;
 static mstat s_ms[256];
 static volatile uint64_t s_next_print;
@@ -215,7 +239,7 @@ void wws_njob_stats_tick(void)
     if (!__atomic_compare_exchange_n(&s_next_print, &nx, now + 10000000000ull, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
     if (!nx) return;                                   /* the first call only starts the clock */
     static uint64_t lj[256], lns[256], lfb[256], lcmp[256], lbad[256], lnat[256], llift[256];
-    for (size_t i = 0; i < sizeof s_mods / sizeof s_mods[0]; i++) {
+    for (size_t i = 0; i < S_MODS_N; i++) {
         const wws_nmod* m = s_mods[i];
         mstat* s = &s_ms[m->module];
         const uint64_t j = s->jobs, ns = s->ns, fb = s->fb, cmp = s->cmp, bad = s->bad, nat = s->nat_ns, lift = s->lift_ns;
@@ -252,7 +276,7 @@ int wws_njob_try(wws_worker* w, const wws_job* j, int module, wws_result* out)
     nj->module = module; nj->job = j;
     if (!wws_njob_decode(nj, j)) {
         __atomic_add_fetch(&st->fb, 1, __ATOMIC_RELAXED);
-        if (!(__atomic_fetch_or(&st->warned, 1L << 31, __ATOMIC_RELAXED) & (1L << 31)))
+        if (!(__atomic_fetch_or(&st->warned, 1u << 31, __ATOMIC_RELAXED) & (1u << 31)))
             fprintf(stderr, "[ncull] WARNING %d %s: a descriptor the natives do not take (desc %08X, entry %08X): the lifted job runs\n",
                     module, m->name, j->desc_ea, j->entry_hi);
         return 0;
@@ -271,7 +295,7 @@ int wws_njob_try(wws_worker* w, const wws_job* j, int module, wws_result* out)
         for (int b = 0; b < 32; b++) {
             if (!(nj->fallback >> b & 1)) continue;
             __atomic_add_fetch(&st->why[b], 1, __ATOMIC_RELAXED);
-            if (!(__atomic_fetch_or(&st->warned, 1L << b, __ATOMIC_RELAXED) & (1L << b)))
+            if (!(__atomic_fetch_or(&st->warned, 1u << b, __ATOMIC_RELAXED) & (1u << b)))
                 fprintf(stderr, "[ncull] WARNING %d %s: first decline for %s (ea 0x%08X size 0x%X op %u, desc %08X): the lifted job runs\n",
                         module, m->name, reason_name(m, b), nj->bad_ea, nj->bad_size, nj->bad_op, j->desc_ea);
         }

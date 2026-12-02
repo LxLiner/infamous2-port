@@ -1,7 +1,10 @@
 # The desktop shortcut "inFAMOUS 2 (PC port)". Setup makes it (tools\setup_build.ps1); tools\play.ps1 makes it again
-# at a start when the port's folder was moved or copied (another drive, another PC) and the shortcut points to a
-# folder that is not there any more. Only for an install whose Setup made one (work\shortcut.txt: the shortcut's file
-# name, no path), and never over a shortcut that points to another install that is there.
+# at a start only when the port's folder was moved (another drive) and the shortcut points to a folder that is not
+# there any more. Only for an install whose Setup made one (work\shortcut.txt: the shortcut's file name, no path), and
+# never over a shortcut that points to another install that is there.
+# (GitHub #75, #110) A shortcut that is gone is never made again: the player deleted or moved it (or this is another
+# PC); play.ps1 forgets it (work\shortcut.txt is removed), and likewise when Windows does not let it be written, so a
+# start does not try again each time.
 # PORT_DESKTOP=<folder>: the desktop folder (tests).
 
 function Get-PortDesktop {
@@ -30,7 +33,7 @@ function New-PortShortcut([string]$Root) {
     $lnkPath
 }
 
-# At a start: the shortcut again when it points nowhere (the folder was moved) or is gone (another PC).
+# At a start: the shortcut again when it points nowhere (the folder was moved). A shortcut that is gone stays gone.
 function Update-PortShortcut([string]$Root) {
     $mark = Join-Path $Root "work\shortcut.txt"
     if (-not (Test-Path -LiteralPath $mark)) { return }
@@ -38,15 +41,20 @@ function Update-PortShortcut([string]$Root) {
         $name = ([string](Get-Content -LiteralPath $mark -TotalCount 1)).Trim()
         if (-not $name) { return }
         $lnkPath = Join-Path (Get-PortDesktop) $name
-        if (Test-Path -LiteralPath $lnkPath) {
-            $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($lnkPath)
-            if ($lnk.Arguments -match '-File\s+"([^"]+)"') {
-                $t = $Matches[1]
-                if ($t -ieq (Join-Path $Root "tools\play.ps1")) { return }   # ours
-                if (Test-Path -LiteralPath $t) { return }                     # another install's, which is there: left alone
-            }
+        if (-not (Test-Path -LiteralPath $lnkPath)) {   # deleted or moved by the player, or another PC: not made again
+            Remove-Item -LiteralPath $mark -Force -ErrorAction SilentlyContinue
+            return
         }
+        $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($lnkPath)
+        if ($lnk.Arguments -match '-File\s+"([^"]+)"') {
+            $t = $Matches[1]
+            if ($t -ieq (Join-Path $Root "tools\play.ps1")) { return }   # ours
+            if (Test-Path -LiteralPath $t) { return }                     # another install's, which is there: left alone
+        } else { return }                                                 # not a port shortcut: left alone
         $p = New-PortShortcut $Root
         "The desktop shortcut starts the game from here now ($p)."
-    } catch { "The desktop shortcut could not be made again ($($_.Exception.Message)); the game starts the same." }
+    } catch {
+        Remove-Item -LiteralPath $mark -Force -ErrorAction SilentlyContinue   # not tried again at every start
+        "The desktop shortcut could not be made again ($($_.Exception.Message)); the game starts the same."
+    }
 }

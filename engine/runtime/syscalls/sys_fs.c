@@ -31,6 +31,35 @@ sys_fs_fd_info  g_sys_fs_fds[SYS_FS_FD_MAX];
 sys_fs_dir_info g_sys_fs_dirs[SYS_FS_DIR_MAX];
 char            g_sys_fs_root[512] = ".";
 
+/* (dips) every guest file read (sys_fs_read, cellFsRead, cellFsAioRead): count, bytes, host time and the
+ * longest single read since the play log last took them (its slow-frame line, gfs=n/KB/ms/max_ms). Relaxed
+ * atomics: four adds per read, nothing else changes. */
+#include <stdatomic.h>
+#include <time.h>
+static _Atomic unsigned long long s_gfs_n, s_gfs_bytes, s_gfs_ns, s_gfs_max;
+unsigned long long ps3_gfs_now(void)
+{
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+void ps3_gfs_note(unsigned long long bytes, unsigned long long t0)
+{
+    const unsigned long long ns = ps3_gfs_now() - t0;
+    atomic_fetch_add_explicit(&s_gfs_n, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s_gfs_bytes, bytes, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s_gfs_ns, ns, memory_order_relaxed);
+    unsigned long long m = atomic_load_explicit(&s_gfs_max, memory_order_relaxed);
+    while (ns > m && !atomic_compare_exchange_weak_explicit(&s_gfs_max, &m, ns, memory_order_relaxed, memory_order_relaxed)) {}
+}
+void ps3_gfs_take(unsigned long long* n, unsigned long long* bytes, unsigned long long* ns, unsigned long long* max_ns)
+{
+    *n = atomic_exchange_explicit(&s_gfs_n, 0, memory_order_relaxed);
+    *bytes = atomic_exchange_explicit(&s_gfs_bytes, 0, memory_order_relaxed);
+    *ns = atomic_exchange_explicit(&s_gfs_ns, 0, memory_order_relaxed);
+    *max_ns = atomic_exchange_explicit(&s_gfs_max, 0, memory_order_relaxed);
+}
+
 static void write_be32(uint32_t addr, uint32_t val)
 {
     uint32_t* p = (uint32_t*)vm_to_host(addr);
@@ -449,6 +478,16 @@ int64_t sys_fs_open(ppu_context* ctx)
  * r5 = size
  * r6 = pointer to receive bytes read (u64*)
  * -----------------------------------------------------------------------*/
+static void ps3_fswatch(const char* who, const char* path, long pos, uint32_t ea, uint64_t size, uint64_t got, uint32_t lr)
+{   /* (2026-11-29 ice) PS3_FSWATCH=<guest ea>,<bytes>: file reads that land in that range (texture streaming into VRAM) */
+    static int on = -1; static unsigned long lo, hi; static int n;
+    if (on < 0) { const char* e = getenv("PS3_FSWATCH"); on = 0;
+        if (e && *e) { const char* c = strchr(e, ','); lo = strtoul(e, NULL, 0); hi = lo + (c ? strtoul(c + 1, NULL, 0) : 0x10000ul); on = 1; } }
+    if (!on || (uint64_t)ea + size <= lo || ea >= hi || n >= 4000) return;
+    n++;
+    fprintf(stderr, "[fswatch] %s '%s' file off %ld size 0x%llX got 0x%llX -> guest 0x%08X..0x%08llX lr 0x%08X\n",
+            who, path ? path : "?", pos, (unsigned long long)size, (unsigned long long)got, ea, (unsigned long long)ea + size, lr);
+}
 int64_t sys_fs_read(ppu_context* ctx)
 {
     int32_t  fd         = LV2_ARG_S32(ctx, 0);
@@ -465,14 +504,21 @@ int64_t sys_fs_read(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     void* buf = vm_to_host(buf_addr);
-    long pos_before = ftell(f->fp);
+#ifdef _WIN32   /* (cpu-compat) 64-bit: a 32-bit long ftell gives -1 past 2 GB */
+    long long pos_before = _ftelli64(f->fp);
+#else
+    long long pos_before = (long long)ftello(f->fp);
+#endif
     /* The VM commits pages on first user-mode touch; a read the CRT hands to
      * the kernel (anything past its 4 KB buffer) into a still-reserved page
      * fails instead, and fread comes back short. GH3's Bink reader saw that
      * as a read error on every movie and never decoded a frame -- solid green
      * video. ppu_fs.cpp fs_prefault is the same fix for cellFs. */
     if (size) vm_commit(buf_addr, (uint32_t)size);
+    const unsigned long long gfs_t0 = ps3_gfs_now();
     size_t nread = fread(buf, 1, (size_t)size, f->fp);
+    ps3_gfs_note(nread, gfs_t0);
+    ps3_fswatch("sys_fs_read", f->path, pos_before, buf_addr, size, nread, (uint32_t)ctx->lr);   /* (ice) */
 
     /* PS3_FSTRACE=<n>: every nth read, the fd and the file offset it came from.
      *
@@ -487,7 +533,7 @@ int64_t sys_fs_read(ppu_context* ctx)
                       s_ft = e ? (atoi(e) > 0 ? atoi(e) : 200) : 0; }
       if (s_ft) { static unsigned long fn;
           if ((++fn % (unsigned long)s_ft) == 0)
-              fprintf(stderr, "[fs] n=%lu fd=%d off=%ld size=%llu -> %llu\n",
+              fprintf(stderr, "[fs] n=%lu fd=%d off=%lld size=%llu -> %llu\n",
                       fn, fd, pos_before, (unsigned long long)size,
                       (unsigned long long)nread); } }
 
@@ -500,7 +546,7 @@ int64_t sys_fs_read(ppu_context* ctx)
     { extern char* getenv(const char*);
       if (getenv("FLOW_FSDBG")) {
         const unsigned char* b = (const unsigned char*)buf;
-        fprintf(stderr, "[FSDBG] read fd=%d '%s' pos=%ld want=%llu got=%zu"
+        fprintf(stderr, "[FSDBG] read fd=%d '%s' pos=%lld want=%llu got=%zu"
                         " head=%02X%02X%02X%02X lr=0x%08X\n",
                 fd, f->path, pos_before, (unsigned long long)size, nread,
                 nread > 0 ? b[0] : 0, nread > 1 ? b[1] : 0,

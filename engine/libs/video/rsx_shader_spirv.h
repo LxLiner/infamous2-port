@@ -84,6 +84,7 @@ int rsx_hlsl_to_spirv(const char* hlsl, int stage,
  * source names its own sets, bindings and locations, nothing is shifted and
  * nothing is flipped. Same arguments and return value as rsx_hlsl_to_spirv;
  * the stub (no glslang) fails. */
+#define RSX_SHADER_STAGE_COMPUTE 2   /* [up] rsx_glsl_to_spirv only: FSR 2's passes (vk_fsr2.inc) */
 int rsx_glsl_to_spirv(const char* glsl, int stage,
                       u32* words, u32 max_words, u32* out_words,
                       char* log, u32 log_size);

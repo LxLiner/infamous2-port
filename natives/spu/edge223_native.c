@@ -75,9 +75,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
+#include <math.h>
 #include <immintrin.h>
 
 #include "spu_context.h"
+#include "ps3emu/ps3_pcr.h"   /* (m4) pcr_skin */
 #include "spu_helpers.h"
 #include "native_float.h"   /* spu_fm, spu_fma ... = the *_lean forms (PS3_NATIVE_FLOAT_LEAN=0: the reference forms) */
 /* trim (2026-11-10): the toolkit's run-time SPU instruction alternatives (runtime/spu/spu_patch.h,
@@ -278,6 +280,79 @@ typedef simde__m512i Z;
 #define B_IN 0x48800000                        /* 2^18 */
 #define B_RSQ 0x71800000                       /* 2^100: a factor from fi */
 #define NOINL __attribute__((noinline))
+/* (sz2, 2026-11-20; SIZING ONLY, default off) PS3_DBG_EDGE_SKIP=1, or PS3_LIVEAB's switch of that name (the engine's
+ * g_ps3_lab[], read at every call): the skinning (0xD0A8) and vertex decompression (0x4448) kernels do their bookkeeping
+ * as always -- prologue / epilogue, the job context's pointers (S+0x50 / +0x60 / +0x170), the stack table -- and replace
+ * their per-vertex work (the palette into host order, the blend, the renormalisation, the position and unit-vector
+ * decoding) by a copy of the outputs the same segment gave the first time it was met in this mode: a memo keyed by the
+ * segment's static input (decompression: its compressed stream, count, offset and scale; skinning: the decompressed
+ * positions, the blend indices / weights, count and kind). The job runs its own code on with the same counts, slots and
+ * command words; the vertices are a segment's real ones from an earlier frame (an animated mesh keeps its first pose),
+ * so the GPU draws about the same geometry. What Edge's math costs the CPU, by its absence: the picture is NOT the
+ * game's (frozen poses), measurement only. (A first form without the memo left the vertex values stale: garbage
+ * triangles over the screen, GPU 13 -> 40-46 ms a frame; useless for the frame rate.) */
+#ifndef EDGE_HARNESS
+#include "ps3emu/ps3_liveab.h"
+extern volatile int g_ps3_lab[] __attribute__((weak, visibility("default")));
+static NOINL int edge_dbg_skip(void)
+{
+    static int env = -1;
+    if (&g_ps3_lab[0]) { const int lab = g_ps3_lab[PS3_LAB_EDGE_SKIP]; if (lab >= 0) return lab; }
+    if (env < 0) { const char* e = getenv("PS3_DBG_EDGE_SKIP"); env = e ? atoi(e) : 0; }
+    return env;
+}
+#else
+static int edge_dbg_skip(void) { return 0; }
+#endif
+typedef struct { uint64_t key; uint32_t n, len[5]; uint8_t data[]; } EdgeMemo;
+#define EMEMO_N (1u << 17)
+static EdgeMemo* g_ememo[EMEMO_N];
+static unsigned long long g_ememo_hit, g_ememo_miss, g_ememo_full, g_ememo_bytes;
+static uint64_t ememo_hash(uint64_t h, const uint8_t* ls, uint32_t lo, uint32_t n)
+{
+    lo &= LSQ;
+    if (lo + n > SPU_LS_SIZE) n = SPU_LS_SIZE - lo;
+    for (uint32_t i = 0; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, ls + lo + i, 8); h = (h ^ w) * 0x100000001B3ull; h ^= h >> 29; }
+    return (h ^ n) * 0xFF51AFD7ED558CCDull;
+}
+/* a hit whose ranges have this call's lengths: copied into this call's output addresses; 1 = done */
+static NOINL int ememo_try(uint64_t key, uint8_t* ls, int n, const uint32_t* lo, const uint32_t* len)
+{
+    for (uint32_t i = 0; i < 32; i++) {
+        const EdgeMemo* e = __atomic_load_n(&g_ememo[(key + i) & (EMEMO_N - 1)], __ATOMIC_ACQUIRE);
+        if (!e) break;
+        if (e->key != key) continue;
+        if ((int)e->n != n) break;
+        for (int r = 0; r < n; r++) if (e->len[r] != len[r] || (lo[r] & LSQ) + len[r] > SPU_LS_SIZE) goto miss;
+        size_t o = 0;
+        for (int r = 0; r < n; r++) { memcpy(ls + (lo[r] & LSQ), e->data + o, len[r]); o += len[r]; }
+        __atomic_fetch_add(&g_ememo_hit, 1, __ATOMIC_RELAXED);
+        return 1;
+    }
+miss:
+    __atomic_fetch_add(&g_ememo_miss, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+static NOINL void ememo_put(uint64_t key, const uint8_t* ls, int n, const uint32_t* lo, const uint32_t* len)
+{
+    size_t tot = 0;
+    for (int r = 0; r < n; r++) { if ((lo[r] & LSQ) + len[r] > SPU_LS_SIZE) return; tot += len[r]; }
+    if (__atomic_load_n(&g_ememo_bytes, __ATOMIC_RELAXED) + tot > (512ull << 20)) { __atomic_fetch_add(&g_ememo_full, 1, __ATOMIC_RELAXED); return; }
+    EdgeMemo* e = (EdgeMemo*)malloc(sizeof *e + tot);
+    if (!e) return;
+    e->key = key; e->n = (uint32_t)n;
+    size_t o = 0;
+    for (int r = 0; r < n; r++) { e->len[r] = len[r]; memcpy(e->data + o, ls + (lo[r] & LSQ), len[r]); o += len[r]; }
+    for (uint32_t i = 0; i < 32; i++) {
+        EdgeMemo* none = NULL;
+        if (__atomic_compare_exchange_n(&g_ememo[(key + i) & (EMEMO_N - 1)], &none, e, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&g_ememo_bytes, tot, __ATOMIC_RELAXED);
+            return;
+        }
+        if (none->key == key) break;                 /* another thread put it first */
+    }
+    free(e);
+}
 static inline simde__m512 zf(Z x) { return simde_mm512_castsi512_ps(x); }
 static inline Z zi(simde__m512 x) { return simde_mm512_castps_si512(x); }
 static inline Z FM(Z a, Z b) { return zi(simde_mm512_mul_ps(zf(a), zf(b))); }
@@ -828,7 +903,240 @@ static const SkinRun k_skin_run_y[2][2][2][4] = {
     { { SKIN_ROW_Y(1, 0, 0), SKIN_ROW_Y(1, 0, 0) }, { SKIN_ROW_Y(1, 1, 0), SKIN_ROW_Y(1, 1, 1) } },
 };
 
+/* ---- (m4, 2026-11-28) PS3_PC_GPUSKIN: Edge's skinning on the GPU (pc-port-design M4 (a)+(b)) -----------------
+ * The GPU's model of this kernel, in plain floats: per vertex the blended matrix M = sum w_j * P[i_j] (multi: 8 bytes
+ * per vertex, (weight, index) x 4, weight / 255; single: one index byte), position' = M (p, 1), each stream'
+ * = M3x3 s (normalised when the kernel renormalises). The palette after the kernel's conversion holds a matrix as
+ * three quads A B C in a rotated layout: row 0 = (A0 B0 C0 | A3), row 1 = (C1 A1 B1 | B3), row 2 = (B2 C2 A2 | C3).
+ * PS3_PC_GPUSKIN=2 (check): the kernel runs as always; the inputs are kept before it and the model is compared with
+ * its result per vertex ([gpuskin-chk] line every 4096 segments: segments, vertices, max position / stream error,
+ * vertices over 1e-3 relative). Non-uniform (r105, cofactor) streams are counted, not compared. */
+#define GKADD(v, n) __atomic_fetch_add(&(v), (unsigned long long)(n), __ATOMIC_RELAXED)
+static int g_gskin = -1;
+static unsigned long long g_gk_seg, g_gk_v, g_gk_bad, g_gk_r105, g_gk_multi, g_gk_pal[4];   /* palettes <= 14 / 32 / 64 / more */
+static uint32_t g_gk_maxm;
+static uint32_t g_gk_ep, g_gk_es;   /* max errors as float bits (positive floats order as ints) */
+static inline float lsf(const uint8_t* ls, uint32_t a) { const uint32_t w = be32(ls + (a & LSM)); float f; memcpy(&f, &w, 4); return f; }
+/* the blended 3x4 matrix of vertex v, rows host order, from the converted palette at M */
+static void gk_matrix(const uint8_t* ls, uint32_t M, int multi, uint32_t IW, uint32_t v, float out[3][4])
+{
+    float acc[12] = { 0 };
+    uint32_t idx[4]; float w[4]; int n;
+    if (multi) {
+        const uint8_t* b = ls + (((IW & LSQ) + 8 * v) & LSM);
+        for (int j = 0; j < 4; j++) { w[j] = b[2 * j] * (1.0f / 255.0f); idx[j] = b[2 * j + 1]; }
+        n = 4;
+    } else {
+        const uint32_t a = IW + (v & ~1u);
+        idx[0] = ls[(v & 1) ? ((a & ~15u) + ((a + 1) & 15)) & LSM : a & LSM]; w[0] = 1.0f; n = 1;
+    }
+    for (int j = 0; j < n; j++) {
+        if (w[j] == 0.0f) continue;
+        const uint32_t m = M + 48 * idx[j];
+        float A[4], B[4], C[4];
+        for (int c = 0; c < 4; c++) { A[c] = lsf(ls, m + 4 * c); B[c] = lsf(ls, m + 16 + 4 * c); C[c] = lsf(ls, m + 32 + 4 * c); }
+        const float r[12] = { A[0], B[0], C[0], A[3], C[1], A[1], B[1], B[3], B[2], C[2], A[2], C[3] };
+        for (int e = 0; e < 12; e++) acc[e] += w[j] * r[e];
+    }
+    for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) out[r][c] = acc[4 * r + c];
+}
+static inline void gk_err(uint32_t* slot, float e)
+{
+    uint32_t b; memcpy(&b, &e, 4);
+    uint32_t o = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (b > o && !__atomic_compare_exchange_n(slot, &o, b, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+typedef struct { uint8_t* buf; uint32_t cap; } GkSave;
+/* PS3_PC_GPUSKIN=1: the segment's skinning inputs into a block of the GPU skin ring (pcr_skin, ps3_pcr.h); the kernel
+ * still runs (the job's own output stays the CPU-skinned one: what a draw that is not skinned on the GPU draws).
+ * The block waits for the segment's hole (edge223_lists_native.c, edge_gskin_take) on this thread; the next
+ * segment's vertex decompression (0x4448) forgets it. 64 MB ring: ~25 frames of blocks at ~2.5 MB a frame. */
+#define GK_RING (128u << 20)
+static uint8_t* g_gk_ring;
+static uint64_t g_gk_head;
+static uint32_t g_gk_seq;
+static unsigned long long g_gk_made, g_gk_big;
+static _Thread_local pcr_skin* t_gk_pend;
+static _Thread_local uint32_t t_gk_pend_seq;
+int edge_gskin_on(void) { return g_gskin == 1 || g_gskin >= 3; }
+static _Thread_local int t_gk_noskin;   /* =3: the kernel converts the palette and keeps its bookkeeping, no skinning */
+/* the pending block of this thread's segment (0 = none), taken once */
+const pcr_skin* edge_gskin_take(uint32_t* seq)
+{
+    const pcr_skin* b = t_gk_pend;
+    t_gk_pend = NULL;
+    if (b) *seq = t_gk_pend_seq;
+    return b;
+}
+static void edge_gskin_forget(void) { t_gk_pend = NULL; }
+static pcr_skin* gk_alloc(uint32_t bytes)
+{
+    if (!g_gk_ring) {
+        static int busy;
+        if (!__atomic_exchange_n(&busy, 1, __ATOMIC_ACQ_REL)) {
+            uint8_t* r = (uint8_t*)_aligned_malloc(GK_RING, 64);
+            __atomic_store_n(&g_gk_ring, r, __ATOMIC_RELEASE);
+            if (!r) return NULL;
+        } else {
+            while (!__atomic_load_n(&g_gk_ring, __ATOMIC_ACQUIRE)) _mm_pause();
+        }
+    }
+    bytes = (bytes + 63u) & ~63u;
+    if (bytes > GK_RING / 64u) { GKADD(g_gk_big, 1); return NULL; }
+    uint64_t o = __atomic_fetch_add(&g_gk_head, bytes, __ATOMIC_RELAXED) % GK_RING;
+    if (o + bytes > GK_RING) o = __atomic_fetch_add(&g_gk_head, bytes, __ATOMIC_RELAXED) % GK_RING;   /* the wrap: once more */
+    if (o + bytes > GK_RING) return NULL;
+    return (pcr_skin*)(g_gk_ring + o);
+}
+static int edge_skin_core_inner(u128* gpr, uint8_t* ls);
+static int edge_skin_gpu(u128* gpr, uint8_t* ls)
+{
+    t_gk_pend = NULL;
+    const uint32_t S = gpr[3]._u32[0], M = gpr[4]._u32[0], NM = gpr[5]._u32[0], IW = gpr[6]._u32[0];
+    if ((S & 15) || S + 0x90 > SPU_LS_SIZE) return edge_skin_core_inner(gpr, ls);
+    const Q s0 = lq(ls, S);
+    const uint8_t b0 = s0._u32[0] >> 24, type = (s0._u32[1] >> 8) & 15;
+    if ((b0 & 0x10) || !NM || !type) return edge_skin_core_inner(gpr, ls);
+    const int nonuni = type == 3 || type == 6, multi = (uint8_t)(type - 4) > 2, renorm = !(type == 4 || type == 1);
+    const uint32_t s60 = be32(ls + S + 0x60), numv = (s0._u32[2] >> 16) & 0xFFFF, pos = word_at(ls, S + 0x5C);
+    uint32_t st[9]; int nst = s60 == 0 ? 0 : (nonuni ? 0 : 1); st[0] = s60;
+    for (int i = 0; i < 4; i++) {
+        const uint32_t a = word_at(ls, S + 4 * i + 100), b = word_at(ls, S + 4 * i + 116);
+        st[nst] = a; nst += a != 0; st[nst] = b; nst += b != 0;
+    }
+    /* streams A and B in the job's output order: the cofactor stream (s60 of a non-uniform type) first, then the
+     * 3x3 ones (for a uniform type st[0] is s60 itself) */
+    uint32_t sa = 0, sb = 0; int ka = 0, kb = 0;
+    if (nonuni && s60) { sa = s60; ka = 1; if (nst > 0) sb = st[0]; }
+    else { if (nst > 0) sa = st[0]; if (nst > 1) sb = st[1]; }
+    if (!numv || numv > 4096 || (pos & 15) || pos + 16 * numv > SPU_LS_SIZE ||
+        (sa && sa + 16 * numv > SPU_LS_SIZE) || (sb && sb + 16 * numv > SPU_LS_SIZE)) return edge_skin_core_inner(gpr, ls);
+    uint32_t mx = 0;
+    for (uint32_t v = 0; v < numv; v++) {
+        if (multi) { const uint8_t* b = ls + (((IW & LSQ) + 8 * v) & LSM); for (int j = 0; j < 4; j++) if (b[2 * j] && b[2 * j + 1] > mx) mx = b[2 * j + 1]; }
+        else { const uint32_t a = IW + (v & ~1u); const uint32_t i = ls[(v & 1) ? ((a & ~15u) + ((a + 1) & 15)) & LSM : a & LSM]; mx = i > mx ? i : mx; }
+    }
+    const uint32_t npal = mx + 1;
+    pcr_skin* bk = gk_alloc((uint32_t)sizeof(pcr_skin) + 48u * npal + 64u * numv);
+    if (!bk) return edge_skin_core_inner(gpr, ls);
+    bk->magic = 0;
+    bk->numv = numv; bk->npal = npal;
+    bk->pal_off = (uint32_t)sizeof(pcr_skin); bk->vtx_off = bk->pal_off + 48u * npal;
+    bk->key = 0x80000000u | (uint32_t)ka << 12 | (uint32_t)kb << 13 | (uint32_t)renorm << 14 | (sa ? 0u : 0xF0u) | (sb ? 0u : 0xF00u);
+    float* vr = (float*)((uint8_t*)bk + bk->vtx_off);
+    /* the quads byte-swapped whole (one shuffle each): position w = 1, streams w = 0 */
+    const __m128i bs = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const __m128i one_w = _mm_setr_epi32(0, 0, 0, 0x3F800000), keep3 = _mm_setr_epi32(-1, -1, -1, 0);
+    const uint8_t* lp = ls + pos; const uint8_t* la = ls + sa; const uint8_t* lb = ls + sb;
+    for (uint32_t v = 0; v < numv; v++, vr += 16) {
+        const __m128i qp = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(lp + 16 * v)), bs);
+        _mm_storeu_si128((__m128i*)vr, _mm_or_si128(_mm_and_si128(qp, keep3), one_w));
+        _mm_storeu_si128((__m128i*)(vr + 4), sa ? _mm_and_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(la + 16 * v)), bs), keep3) : _mm_setzero_si128());
+        _mm_storeu_si128((__m128i*)(vr + 8), sb ? _mm_and_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(lb + 16 * v)), bs), keep3) : _mm_setzero_si128());
+        uint32_t bi = 0, bw = 0;
+        if (multi) { const uint8_t* b = ls + (((IW & LSQ) + 8 * v) & LSM); for (int j = 0; j < 4; j++) { bw |= (uint32_t)b[2 * j] << (8 * j); bi |= (uint32_t)b[2 * j + 1] << (8 * j); } }
+        else { const uint32_t a = IW + (v & ~1u); bi = ls[(v & 1) ? ((a & ~15u) + ((a + 1) & 15)) & LSM : a & LSM]; bw = 255u; }
+        memcpy(&vr[12], &bi, 4); memcpy(&vr[13], &bw, 4); vr[14] = vr[15] = 0.0f;
+    }
+    t_gk_noskin = g_gskin >= 3;
+    const int ok = edge_skin_core_inner(gpr, ls);
+    t_gk_noskin = 0;
+    if (!ok) return 0;
+    bk->pad = g_gskin >= 3 ? 1u : 0u;
+    /* the palette after the kernel's conversion (rotated A B C layout, gk_matrix) as plain rows */
+    float* pr = (float*)((uint8_t*)bk + bk->pal_off);
+    for (uint32_t m = 0; m < npal; m++, pr += 12) {
+        const uint32_t a = (M & LSQ) + 48 * m;
+        float A[4], B[4], C[4];
+        for (int c = 0; c < 4; c++) { A[c] = lsf(ls, a + 4 * c); B[c] = lsf(ls, a + 16 + 4 * c); C[c] = lsf(ls, a + 32 + 4 * c); }
+        const float r[12] = { A[0], B[0], C[0], A[3], C[1], A[1], B[1], B[3], B[2], C[2], A[2], C[3] };
+        memcpy(pr, r, sizeof r);
+    }
+    const uint32_t seq = __atomic_add_fetch(&g_gk_seq, 1, __ATOMIC_RELAXED);
+    bk->seq = seq;
+    __atomic_store_n(&bk->magic, PCR_SKIN_MAGIC, __ATOMIC_RELEASE);
+    t_gk_pend = bk; t_gk_pend_seq = seq;
+    if ((GKADD(g_gk_made, 1) & 0x3FFFu) == 0)
+        fprintf(stderr, "[gpuskin] %llu segments kept for the GPU (%llu too big), ring at %llu MB\n", g_gk_made + 1, g_gk_big,
+                (unsigned long long)(g_gk_head >> 20));
+    return 1;
+}
+static _Thread_local GkSave t_gk;
+static int edge_skin_core_inner(u128* gpr, uint8_t* ls);
 static int edge_skin_core(u128* gpr, uint8_t* ls)
+{
+    if (__builtin_expect(g_gskin < 0, 0)) {
+        const char* e = getenv("PS3_PC_GPUSKIN");
+        const int v = e ? atoi(e) : 0;
+        fprintf(stderr, "[gpuskin] PS3_PC_GPUSKIN %d: %s\n", v, v == 2 ? "check: the GPU's skinning model against the kernel" :
+                v == 1 ? "Edge's skinning on the GPU (the job still skins too)" :
+                v == 3 ? "Edge's skinning on the GPU, the job does not skin (CPU fallback on the draw thread)" :
+                v == 4 ? "as 3, and known segments skip the job (owned meshes, edge223_lists_native.c)" : "off (the job skins)");
+        g_gskin = v > 4 ? 0 : v;
+    }
+    if (g_gskin == 1 || g_gskin >= 3) return edge_skin_gpu(gpr, ls);
+    if (g_gskin != 2) return edge_skin_core_inner(gpr, ls);
+    /* keep the inputs: positions, streams, bone bytes (the whole LS: simplest, 256 KB per call, check mode only) */
+    if (!t_gk.buf) { t_gk.buf = (uint8_t*)malloc(SPU_LS_SIZE); if (!t_gk.buf) return edge_skin_core_inner(gpr, ls); }
+    memcpy(t_gk.buf, ls, SPU_LS_SIZE);
+    const uint32_t S = gpr[3]._u32[0], M = gpr[4]._u32[0], NM = gpr[5]._u32[0], IW = gpr[6]._u32[0];
+    const int ok = edge_skin_core_inner(gpr, ls);
+    if (!ok) return 0;
+    const uint8_t* in = t_gk.buf;
+    const Q s0 = lq(in, S);
+    const uint8_t b0 = s0._u32[0] >> 24, type = (s0._u32[1] >> 8) & 15;
+    if ((b0 & 0x10) || !NM || !type) return 1;            /* no body: nothing skinned */
+    const int nonuni = type == 3 || type == 6, multi = (uint8_t)(type - 4) > 2, renorm = !(type == 4 || type == 1);
+    const uint32_t s60 = be32(in + S + 0x60), numv = (s0._u32[2] >> 16) & 0xFFFF, pos = word_at(in, S + 0x5C);
+    uint32_t st[9]; int nst = s60 == 0 ? 0 : (nonuni ? 0 : 1); st[0] = s60;
+    for (int i = 0; i < 4; i++) {
+        const uint32_t a = word_at(in, S + 4 * i + 100), b = word_at(in, S + 4 * i + 116);
+        st[nst] = a; nst += a != 0; st[nst] = b; nst += b != 0;
+    }
+    const int r105 = nonuni && s60 != 0;
+    GKADD(g_gk_seg, 1); GKADD(g_gk_v, numv);
+    if (r105) GKADD(g_gk_r105, 1);
+    if (multi) GKADD(g_gk_multi, 1);
+    uint32_t bad = 0, mx = 0;
+    for (uint32_t v = 0; v < numv; v++) {
+        if (multi) { const uint8_t* b = in + (((IW & LSQ) + 8 * v) & LSM); for (int j = 0; j < 4; j++) if (b[2 * j] && b[2 * j + 1] > mx) mx = b[2 * j + 1]; }
+        else { const uint32_t a = IW + (v & ~1u); const uint32_t i = in[(v & 1) ? ((a & ~15u) + ((a + 1) & 15)) & LSM : a & LSM]; mx = i > mx ? i : mx; }
+        float m[3][4];
+        gk_matrix(ls, M & LSQ, multi, IW, v, m);          /* the converted palette: the kernel's output LS */
+        const float px = lsf(in, pos + 16 * v), py = lsf(in, pos + 16 * v + 4), pz = lsf(in, pos + 16 * v + 8);
+        float ep = 0, mag = 1e-6f;
+        for (int r = 0; r < 3; r++) {
+            const float ref = m[r][0] * px + m[r][1] * py + m[r][2] * pz + m[r][3];
+            const float got = lsf(ls, pos + 16 * v + 4 * r);
+            const float d = ref > got ? ref - got : got - ref;
+            ep = d > ep ? d : ep; mag = (ref < 0 ? -ref : ref) > mag ? (ref < 0 ? -ref : ref) : mag;
+        }
+        float es = 0;
+        for (int i = (r105 ? 1 : 0); i < nst && i < 3; i++) {
+            const uint32_t a = st[i] + 16 * v;
+            const float sx = lsf(in, a), sy = lsf(in, a + 4), sz = lsf(in, a + 8);
+            float o[3];
+            for (int r = 0; r < 3; r++) o[r] = m[r][0] * sx + m[r][1] * sy + m[r][2] * sz;
+            if (renorm) { const float l = sqrtf(o[0] * o[0] + o[1] * o[1] + o[2] * o[2]); if (l > 0) for (int r = 0; r < 3; r++) o[r] /= l; }
+            for (int r = 0; r < 3; r++) { const float d = fabsf(o[r] - lsf(ls, a + 4 * r)); es = d > es ? d : es; }
+        }
+        if (ep / mag > 1e-3f || es > 1e-2f) bad++;
+        gk_err(&g_gk_ep, ep / mag); gk_err(&g_gk_es, es);
+    }
+    if (bad) GKADD(g_gk_bad, bad);
+    GKADD(g_gk_pal[mx < 14 ? 0 : mx < 32 ? 1 : mx < 64 ? 2 : 3], 1);
+    { uint32_t o = __atomic_load_n(&g_gk_maxm, __ATOMIC_RELAXED);
+      while (mx + 1 > o && !__atomic_compare_exchange_n(&g_gk_maxm, &o, mx + 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {} }
+    const unsigned long long n = g_gk_seg;
+    if ((n & 0xFFFu) == 0) {
+        float ep, es; memcpy(&ep, &g_gk_ep, 4); memcpy(&es, &g_gk_es, 4);
+        fprintf(stderr, "[gpuskin-chk] %llu segments (%llu multi-weight, %llu non-uniform), %llu vertices: max position error %.2e (relative), "
+                "max stream error %.2e, %llu vertices over | matrices used <=14 %llu, <=32 %llu, <=64 %llu, more %llu (max %u)\n",
+                n, g_gk_multi, g_gk_r105, g_gk_v, ep, es, g_gk_bad, g_gk_pal[0], g_gk_pal[1], g_gk_pal[2], g_gk_pal[3], g_gk_maxm);
+    }
+    return 1;
+}
+static int edge_skin_core_inner(u128* gpr, uint8_t* ls)
 {
     const uint32_t S = gpr[3]._u32[0], M = gpr[4]._u32[0], NM = gpr[5]._u32[0], IW = gpr[6]._u32[0];
     const uint32_t sp = gpr[1]._u32[0], sp2 = sp - 816;
@@ -955,6 +1263,22 @@ static int edge_skin_core(u128* gpr, uint8_t* ls)
                 const Q qb = quad_at(ls, b); sq(ls, sp2 + 32 + 16 * n, qb); n += qb._u32[0] != 0;
             }
         }
+        /* (sz2) sizing only: PS3_DBG_EDGE_SKIP's memo of the per-vertex outputs (see edge_dbg_skip) */
+        const int sz2skip = edge_dbg_skip();
+        uint64_t sz2key = 0; uint32_t sz2lo[5], sz2len[5]; int sz2n = 0, sz2hit = 0;
+        if (sz2skip) {
+            const uint32_t sv = (s0._u32[2] >> 16) & 0xFFFF, sn8 = (sv + 7) & ~7u, snn = k.renorm ? sn8 : n4;
+            sz2lo[sz2n] = k.pos; sz2len[sz2n++] = 16 * n4;
+            if (k.r105) { sz2lo[sz2n] = k.s60; sz2len[sz2n++] = 16 * snn; }
+            for (int i = 0; i < k.nst && sz2n < 5; i++) { sz2lo[sz2n] = k.st[i]; sz2len[sz2n++] = 16 * snn; }
+            uint64_t h = 0x5A21u ^ ((uint64_t)type << 8) ^ ((uint64_t)fmt << 16) ^ ((uint64_t)sv << 24) ^ ((uint64_t)k.nst << 40) ^
+                         ((uint64_t)k.multi << 44) ^ ((uint64_t)k.renorm << 45) ^ ((uint64_t)k.r105 << 46);
+            h = ememo_hash(h, ls, k.pos, 16 * n4 < 512 ? 16 * n4 : 512);
+            h = ememo_hash(h, ls, IW & LSQ, k.multi ? (8 * n4 < 256 ? 8 * n4 : 256) : (n4 < 256 ? n4 : 256));
+            sz2key = h;
+            sz2hit = ememo_try(sz2key, ls, sz2n, sz2lo, sz2len);
+        }
+        if (!sz2hit) {   /* (sz2) */
         /* the palette in host order for the fast path, and which matrices it may take */
         /* 256..511 stay zero. On the heap, 64-byte aligned: Windows does not promise a
          * thread-local block more than 16 (cpu agent) */
@@ -985,8 +1309,8 @@ static int edge_skin_core(u128* gpr, uint8_t* ls)
         k.okm = okm; k.pal = pal;
         const uint32_t csr = _mm_getcsr();
         _mm_setcsr(CSR_FAST);
-        (g_avx2 ? k_skin_run_y : k_skin_run)[k.multi][k.renorm][k.r105][k.nst](ls, &k, n4, chunk, IW, csr);
-        if (k.renorm) {
+        if (!t_gk_noskin) (g_avx2 ? k_skin_run_y : k_skin_run)[k.multi][k.renorm][k.r105][k.nst](ls, &k, n4, chunk, IW, csr);
+        if (k.renorm && !t_gk_noskin) {
             const uint32_t numv = (be32(ls + S + 8) >> 16) & 0xFFFF, n8 = (numv + 7) & ~7u;
             /* 0x6E98 over each stream, as the job does once all chunks are skinned */
             void (*const norm)(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t) = g_avx2 ? normalize_ls_y : normalize_ls;
@@ -994,6 +1318,8 @@ static int edge_skin_core(u128* gpr, uint8_t* ls)
             if (k.r105) norm(ls, k.s60, 0, n8, csr);
         }
         _mm_setcsr(csr);
+        if (sz2skip) ememo_put(sz2key, ls, sz2n, sz2lo, sz2len);
+        }   /* (sz2) */
         {
             Q q = lq(ls, S + 0x50);
             q._u32[((sp2 + 8) >> 2) & 3] = M > IW ? IW : M;
@@ -1317,9 +1643,16 @@ typedef struct {
  * the segment is kept (the index list stays as the segment has it). 2 = the transform runs and a segment whose
  * every vertex is outside one and the same frustum plane is dropped whole (what the job does with it too),
  * the per-triangle tests (outside, back face, zero area) and the compaction are skipped.
- * PS3RECOMP_EDGE_TSC=1: cycles per kernel (and the cull's transform / triangle loop apart) in the exit report. */
+ * PS3RECOMP_EDGE_TSC=1: cycles per kernel (and the cull's transform / triangle loop apart) in the exit report.
+ * (m4, 2026-11-28) PS3_PC_EDGE_NOCULL = the same switch under the PC design's name (pc-port-design M4 step 1; wins
+ * over PS3RECOMP_EDGE_GPU when both are set), plus 3 = a look-test diagnostic: the job culls as always but with the
+ * winding flipped for the back-face modes (r4 2/3), so it keeps exactly the triangles it would drop as back faces:
+ * if those meshes VANISH the RSX's own cull state culls back faces for Edge's draws (mode 1 is then safe); if they
+ * show inside out, it does not. [edge-cull] line every 8192 cull calls: modes (r4 1 = no back-face test, 2/3 = the
+ * two windings, other = not culled), triangles in / kept. */
 static int g_gpu, g_tsc;
 static unsigned long long g_cs_calls, g_cs_nt, g_cs_kept, g_cs_zero, g_cs_xf_cyc, g_cs_run_cyc, g_cs_gpu_cull;
+static unsigned long long g_cs_mode[4];
 #define CSADD(v, n) __atomic_fetch_add(&(v), (unsigned long long)(n), __ATOMIC_RELAXED)
 static inline uint32_t be16(const uint8_t* p) { return (uint32_t)p[0] << 8 | p[1]; }
 
@@ -1638,6 +1971,7 @@ static int edge_cull_core(u128* gpr, uint8_t* ls)
                 k.kept = (k.nt && (andc & 252)) ? 0 : k.nt;
                 CSADD(g_cs_gpu_cull, 1);
             } else {
+                if (g_gpu == 3 && r10 >= 2) k.wind ^= 0x80000000u;   /* diagnostic: keep the back faces only */
                 static _Thread_local uint8_t idx[24 * 5462 + 128];   /* 65535 indexes at most */
                 memcpy(idx, ls + k.B, 24 * k.ng + 64);
                 k.idx = idx;
@@ -1648,8 +1982,12 @@ static int edge_cull_core(u128* gpr, uint8_t* ls)
                 (g_avx2 ? cull_run_y : cull_run)(ls, &k, csr);
                 _mm_setcsr(csr);
             }
-            CSADD(g_cs_calls, 1); CSADD(g_cs_nt, k.nt); CSADD(g_cs_kept, k.kept);
+            const unsigned long long nc = __atomic_add_fetch(&g_cs_calls, 1, __ATOMIC_RELAXED);
+            CSADD(g_cs_nt, k.nt); CSADD(g_cs_kept, k.kept); CSADD(g_cs_mode[r10], 1);
             if (k.nt && !k.kept) CSADD(g_cs_zero, 1);
+            if ((nc & 0x1FFFu) == 0)
+                fprintf(stderr, "[edge-cull] %llu cull calls (nocull %d): r4 1 x%llu, 2 x%llu, 3 x%llu | triangles %llu in, %llu kept (%.1f%%), %llu segments dropped whole\n",
+                        nc, g_gpu, g_cs_mode[1], g_cs_mode[2], g_cs_mode[3], g_cs_nt, g_cs_kept, g_cs_nt ? 100.0 * g_cs_kept / g_cs_nt : 0.0, g_cs_zero);
             if (g_tsc) { const unsigned long long c2 = __rdtsc(); CSADD(g_cs_xf_cyc, c1 - c0); CSADD(g_cs_run_cyc, c2 - c1); }
         }
         const uint32_t n = 3 * k.kept;
@@ -2134,6 +2472,22 @@ static int edge_dec_core(u128* gpr, uint8_t* ls)
     /* Everything of the first loop before anything of the second (see the
      * guard above); within a loop the spans are disjoint, so any order. */
     sq(ls, k.U2 + 16 * k.n2, splat4(0)); sq(ls, k.U2 + 16 * k.n2 + 16, splat4(0));
+    /* (sz2) sizing only: PS3_DBG_EDGE_SKIP's memo of the per-vertex outputs (see edge_dbg_skip) */
+    const int sz2skip = edge_dbg_skip();
+    uint64_t sz2key = 0; uint32_t sz2lo[3], sz2len[3]; int sz2n = 0, sz2hit = 0;
+    if (sz2skip) {
+        sz2lo[sz2n] = k.U1; sz2len[sz2n++] = 16 * k.n2;
+        sz2lo[sz2n] = k.U2; sz2len[sz2n++] = 16 * (k.n2 + 2);
+        if (k.tan) { sz2lo[sz2n] = k.U3; sz2len[sz2n++] = 16 * (k.n2 + 2); }
+        uint64_t h = 0xDEC0u ^ ((uint64_t)k.n2 << 16) ^ ((uint64_t)k.tan << 40) ^ ((uint64_t)b << 48);
+        h = (h ^ k.X._u32[0] ^ ((uint64_t)k.X._u32[1] << 32)) * 0x100000001B3ull;
+        h = (h ^ k.X._u32[2] ^ ((uint64_t)k.X._u32[3] << 32)) * 0x100000001B3ull;
+        h = ememo_hash(h, ls, k.P, 9 * k.n2 < 1024 ? 9 * k.n2 : 1024);
+        if (k.tan) h = ememo_hash(h, ls, k.P2, 3 * k.n2 < 256 ? 3 * k.n2 : 256);
+        sz2key = h;
+        sz2hit = ememo_try(sz2key, ls, sz2n, sz2lo, sz2len);
+    }
+    if (!sz2hit) {   /* (sz2) */
     if (!fast || b > 16) dec_exact_pos(ls, &k);
     if (!fast) {
         dec_exact_uv(ls, k.P + 6, 9, k.U2, k.n2);
@@ -2153,6 +2507,8 @@ static int edge_dec_core(u128* gpr, uint8_t* ls)
         }
         _mm_setcsr(csr);
     }
+    if (sz2skip) ememo_put(sz2key, ls, sz2n, sz2lo, sz2len);
+    }   /* (sz2) */
     gpr[80] = lq(ls, sp - 0x10); gpr[81] = lq(ls, sp - 0x20); gpr[82] = lq(ls, sp - 0x30);
     gpr[0] = lq(ls, sp + 0x10);
     return 1;
@@ -2657,7 +3013,12 @@ static void edge_init(void)
     const int m = !(e && e[0] == '0');
     rsq_init(); wtab_init(); fnms_init(); dec_tables_init(); dec_desc_init(); idx_tables_init();
     { const char* ea = getenv("PS3_NATIVE_EDGE_AVX2"); g_avx2 = !(ea && ea[0] == '0'); }
-    { const char* eg = getenv("PS3RECOMP_EDGE_GPU"); g_gpu = eg ? atoi(eg) : 0; if (g_gpu < 0 || g_gpu > 2) g_gpu = 0; }
+    { const char* eg = getenv("PS3_PC_EDGE_NOCULL"); if (!eg) eg = getenv("PS3RECOMP_EDGE_GPU");
+      g_gpu = eg ? atoi(eg) : 0; if (g_gpu < 0 || g_gpu > 3) g_gpu = 0;
+      fprintf(stderr, "[edge-cull] PS3_PC_EDGE_NOCULL %d: %s\n", g_gpu,
+              g_gpu == 1 ? "no CPU triangle culling (every triangle kept, the GPU culls)" :
+              g_gpu == 2 ? "whole segments off one frustum plane dropped, no per-triangle culling" :
+              g_gpu == 3 ? "DIAGNOSTIC: the job keeps only the back faces it would drop" : "the job culls (PS3 design)"); }
     { const char* et = getenv("PS3RECOMP_EDGE_TSC"); g_tsc = et && et[0] == '1'; }
     { const char* dl = getenv("PS3RECOMP_EDGE_DEC_LAYOUT"); g_dec_layout = dl ? atoi(dl) != 0 : 1; }
     _Static_assert(sizeof k_env / sizeof k_env[0] == NKERN, "one switch per kernel");
@@ -2669,7 +3030,17 @@ static void edge_init(void)
          * kernel stays opt-in (PS3_NATIVE_EDGE_IDX=1 and 0xC7B8 in natives.txt): edge2 hooked it,
          * the replay passed (ck-rec2/ck-rec3/spu3-p2, Edge 248 -> 235 us), but of its two fight runs
          * one stalled before the title and one walked a different path (scene intact) */
-        const int dflt = k->core == edge_idx_core ? 0 : g_avx2 ? 1 : (k->core == edge_skin_core || k->core == edge_enc_core);
+        /* (deck-perf, 2026-11-17) idx now defaults on with the AVX2 forms: 300/300 job replays exact (150 recorded calls
+         * of the Steam Deck's spot-2 camera spin, x2), three live runs (spin, the umbrella plaza, a street route) reached
+         * the world and exited normally with 0.5-1.5 M native calls each and a correct picture; job 223 per call 363 ->
+         * 335 us (replay, best of 10). PS3_NATIVE_EDGE_IDX=0 turns it off (0xC7B8 must be in natives.txt). */
+        /* Windows: still opt-in (PS3_NATIVE_EDGE_IDX=1) until it has had its own soak there */
+#ifdef _WIN32
+        const int idx_dflt = 0;
+#else
+        const int idx_dflt = g_avx2;
+#endif
+        const int dflt = k->core == edge_idx_core ? idx_dflt : g_avx2 ? 1 : (k->core == edge_skin_core || k->core == edge_enc_core);
         k->mode = m && (ke ? ke[0] != '0' : dflt);
     }
     fprintf(stderr, "[edge] native Edge Geometry kernels (image %d, %s, gpu-cull %d):", EDGE_IMAGE, g_avx2 ? "AVX2" : "SIMDe on AVX2", g_gpu);
@@ -2681,16 +3052,19 @@ static void edge_report_now(void);
 static int edge_entry(spu_context* ctx, EdgeKernel* k)
 {
     if (unlikely(__atomic_load_n(&s_init, __ATOMIC_ACQUIRE) < 0)) edge_init();
+    if (k->core == edge_dec_core) edge_gskin_forget();   /* (m4) a new segment */
     if (!k->mode) return 0;
     const unsigned long long t0 = g_tsc ? __rdtsc() : 0;
     const int ok = k->core(ctx->gpr, ctx->ls);
     if (g_tsc) __atomic_fetch_add(&k->ns_nat, __rdtsc() - t0, __ATOMIC_RELAXED);   /* cycles, in the field's slot */
     if (ok) {
         const unsigned long long nn = __atomic_fetch_add(&k->native, 1, __ATOMIC_RELAXED) + 1;
-        if (g_tsc && k->core == edge_cull_core && (nn & 0x3F) == 0) edge_report_now();   /* a replay never runs the destructor */
+        if (g_tsc && k->core == edge_cull_core && (nn & 0xFFF) == 0) edge_report_now();   /* a replay never runs the destructor */
+        if (!g_tsc && k->core == edge_cull_core && (nn & 0x7FFF) == 0) edge_report_now(); /* (m4) a game run may not either */
         return 1;
     }
-    __atomic_fetch_add(&k->fallback, 1, __ATOMIC_RELAXED);
+    if (k->core == edge_cull_core && ((__atomic_fetch_add(&k->fallback, 1, __ATOMIC_RELAXED) + 1) & 0x7FFF) == 0) edge_report_now();
+    else if (k->core != edge_cull_core) __atomic_fetch_add(&k->fallback, 1, __ATOMIC_RELAXED);
     return 0;
 }
 #define EDGE_HOOK(i) static int edge_hook_##i(spu_context* ctx) { return edge_entry(ctx, &g_kern[i]); }
@@ -2709,6 +3083,9 @@ static void edge_report_now(void)
         if (g_kern[i].native || g_kern[i].fallback)
             fprintf(stderr, " %s %llu native / %llu lifted;", g_kern[i].name, g_kern[i].native, g_kern[i].fallback);
     fprintf(stderr, " exact groups dec %llu enc %llu\n", g_dec_exact, g_enc_exact);
+    if (g_ememo_hit || g_ememo_miss)   /* (sz2) */
+        fprintf(stderr, "[edge] (sz2) PS3_DBG_EDGE_SKIP memo: %llu hits, %llu misses, %llu MB kept, %llu not kept (full)\n",
+                g_ememo_hit, g_ememo_miss, g_ememo_bytes >> 20, g_ememo_full);
     fprintf(stderr, "[edge] cull stage: %llu calls, %llu triangles in, %llu kept (%.1f%%), %llu segments dropped whole, %llu by the GPU switch\n",
             g_cs_calls, g_cs_nt, g_cs_kept, g_cs_nt ? 100.0 * g_cs_kept / g_cs_nt : 0.0, g_cs_zero, g_cs_gpu_cull);
     if (g_tsc) {

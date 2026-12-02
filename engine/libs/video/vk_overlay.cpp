@@ -25,11 +25,15 @@
 #include "backends/imgui_impl_sdl2.h"
 
 #include "../../include/ps3emu/ps3_settings.h"
+#include "../../include/ps3emu/ps3_liveab.h"   /* (ft1) PS3_LIVEAB=PS3_OVERLAY_HUD=<a>|<b>: the HUD flipped in-run */
 #include "../../include/ps3emu/ps3_title_view.h"   /* (dofov) the Depth of field page: does the title tell gameplay from cutscenes */
 #include "../../include/ps3emu/ps3_lightfx.h"   /* [light] the Lighting page (vk_overlay_light.inc) */
 #include "../../include/ps3emu/ps3_game_mods.h" /* [mods] the Mods page: runtime/ppu/ppu_fs_mods.h */
 #include "mod_preview.h"                        /* [modsui] a mod's preview picture, decoded and shrunk */
+#include "vk_dlss.h"   /* [up] the Upscaler row: DLSS state */
+#include "vk_ffxup.h"  /* [up] the Upscaler row: the FSR version in use */
 #include "vk_postfx.h"
+#include "rsx_hdtex.h"   /* (hdtex) the HD texture pack */
 #include "vk_overlay_theme.h"   /* the inFAMOUS look: Hero (blue) / Infamous (red) */
 #include "../../include/ps3emu/ps3_pad_icons.h"
 #include "../../runtime/spu/spu_patch.h"   /* [trim] the SPU instruction alternatives (Mesh trimming) */
@@ -115,6 +119,10 @@ extern volatile int      g_pad_overlay_open;   /* libs/input/cellPad.c */
 extern volatile int      g_pad_overlay_present; /* cellPad: a menu exists */
 extern volatile int      g_pad_layout_note;     /* cellPad: 1 = the player's old input.toml just got Esc as START */
 extern volatile uint32_t g_pad_overlay_nav, g_pad_overlay_nav2, g_pad_overlay_raw;
+int  inf2_movie_open_now(void);                                  /* libs/game/inf2_movie_skip.c: the skip ring */
+int  inf2_movie_skip_ring(float* fill, float* alpha, int* glyph);
+void inf2_movie_skip_mouse(int down_on_ring);
+void inf2_movie_skip_set_refresh(void (*fn)(void));
 }
 
 volatile int g_vk_overlay_active;
@@ -163,6 +171,11 @@ enum {
     V_GAME_MODS,              /* [mods] */
     V_FOV,                    /* (dofov) the title's field of view (cheats.cpp), live */
     V_MSAA, V_ALPHA_AA,       /* [aa] read at start (rsx_vulkan_backend.c vk_msaa.inc, rsx_fp_apply_alpha_aa) */
+    V_SHADOW_LOD,             /* (deck) far shadow cascade detail (natives/spu/job210_native.c), live */
+    V_UPSCALE_MODE,           /* [up] read at start (vk_upscale.inc) */
+    V_UPSCALER,               /* [up] auto / fsr1 / fsr2 / dlss */
+    V_DETAIL,                 /* [lod] the title's level-of-detail distances (cheats.cpp), live */
+    V_HDTEX,                  /* (hdtex) HD textures made on this PC (rsx_hdtex.c), live */
     V_N
 };
 static const char* const kVar[V_N] = {
@@ -179,6 +192,11 @@ static const char* const kVar[V_N] = {
     "PS3_GAME_MODS",                                  /* [mods] read once, at start */
     "PS3_FOV",                                        /* (dofov) percent of the game's field of view */
     "PS3RECOMP_MSAA", "PS3RECOMP_ALPHA_AA",           /* [aa] read once, at start */
+    "PS3RECOMP_SHADOW_LOD",                           /* (deck) 1 = the game's far shadows, 20 = reduced */
+    "PS3RECOMP_UPSCALE_MODE",                         /* [up] read once, at start */
+    "PS3RECOMP_UPSCALER",                             /* [up] read once, at start */
+    "PS3RECOMP_DETAIL_DISTANCE",                      /* [lod] low | normal | high | ultra */
+    "PS3_HDTEX",                                      /* (hdtex) 1 = on */
 };
 /* Plain arrays: filled during this file's dynamic initialisation, before
  * main (zero-initialised storage exists before any of it runs). */
@@ -367,6 +385,8 @@ static struct StartEnv {
 } s_start_env;
 #endif
 
+static bool s_preload_done;   /* the file was read (or deliberately not: PS3_OVERLAY_INI="") */
+
 static void preload(void)
 {
     if (overlay_off()) return;
@@ -374,6 +394,7 @@ static void preload(void)
     for (int i = 0; i < LOWEND_N; i++) s_le_src[i] = getenv(kLowEnd[i].var) ? LE_ENV : LE_NONE;   /* (lowend) */
     /* Headless runs never read the player's file. */
     if (!env_on("PS3RECOMP_VK_WINDOW")) return;
+    s_preload_done = true;
     const char* p = getenv("PS3_OVERLAY_INI");
     if (p) snprintf(s_ini_path, sizeof s_ini_path, "%s", p);   /* "" = none */
     else default_ini_path(s_ini_path, sizeof s_ini_path);
@@ -445,6 +466,15 @@ static void preload(void)
                 s_ini_path, applied, kept);
 }
 static struct Preload { Preload() { preload(); } } s_preload_run;
+
+/* (GitHub #121) The exe started with no arguments (Steam, a shortcut to the .exe: main.cpp bare_start)
+ * gets tools/play.ps1's variables only in main, after the static start above ran without them (no
+ * PS3RECOMP_VK_WINDOW: the file was not read, the menu had nowhere to save). main calls this once
+ * they are set: the same start as the .cmd's. Nothing when the file was read already. */
+extern "C" void vk_overlay_settings_after_start(void)
+{
+    if (!s_preload_done) preload();
+}
 
 static void set_value(int v, const char* fmt, ...)
 {
@@ -591,11 +621,14 @@ static Notice s_notice[3];
 static std::mutex s_notice_lock;
 static volatile double s_notice_until;
 
+static bool s_open_held;                 /* [menu-g] the menu just opened: buttons held then wait for a release */
 static void update_active(void)
 {
     g_vk_overlay_active = (s_enabled && s_color_ok && !s_failed &&
-                           (s_open || s_hud || s_notice_until > now_s())) ? 1 : 0;
+                           (s_open || s_hud || s_notice_until > now_s() || inf2_movie_open_now())) ? 1 : 0;
 }
+static void movie_refresh(void) { update_active(); }   /* a cutscene movie opened / closed: the skip ring */
+static struct MovieRing { MovieRing() { inf2_movie_skip_set_refresh(movie_refresh); } } s_movie_ring_hook;
 
 /* [saves] a system dialog can be drawn (vk_overlay_saves.cpp waits for the player) */
 extern "C" int vk_overlay_can_show(void) { return s_enabled && s_color_ok && !s_failed; }
@@ -614,7 +647,23 @@ static void notice_for(const char* text, double secs)
 }
 
 extern "C" void vk_overlay_notice(const char* text) { notice_for(text, 3.0); }
+extern "C" void vk_overlay_trophy(int id);   /* [trophies] the unlock popup (vk_overlay_trophies.inc) */
 extern "C" void vk_overlay_notice_for(const char* text, double secs) { notice_for(text, secs); }
+/* (shader064) A notice that replaces the newest one when that one starts with the same `key` (a progress
+ * line updated every second: "Preparing shaders: 400 of 1700"), else a new one like vk_overlay_notice_for. */
+extern "C" void vk_overlay_notice_update(const char* key, const char* text, double secs)
+{
+    if (!s_enabled || !text || !key) return;
+    {
+        std::lock_guard<std::mutex> g(s_notice_lock);
+        if (strncmp(s_notice[0].text, key, strlen(key)) != 0)
+            memmove(&s_notice[1], &s_notice[0], sizeof s_notice[0] * 2);
+        snprintf(s_notice[0].text, sizeof s_notice[0].text, "%s", text);
+        s_notice[0].until = now_s() + secs;
+        if (s_notice[0].until > s_notice_until) s_notice_until = s_notice[0].until;
+    }
+    update_active();
+}
 /* Something outside this file's settings changed what the file holds (the Cheats page). */
 extern "C" void vk_overlay_settings_changed(void)
 {
@@ -645,6 +694,7 @@ static void set_open(int o)
     g_pad_overlay_open = o;          /* cellPad: every port reads neutral while open */
     fprintf(stderr, "[overlay] menu %s\n", o ? "open" : "closed");   /* [menu-e] (test drivers wait for it) */
     if (o) {
+        s_open_held = true;              /* [menu-g] the press that opened it is not the menu's (feed_pad) */
         /* The cursor back for the menu, whatever the game had done with it. */
         s_rel_mouse_saved = SDL_GetRelativeMouseMode() == SDL_TRUE;
         if (s_rel_mouse_saved) SDL_SetRelativeMouseMode(SDL_FALSE);
@@ -656,7 +706,7 @@ static void set_open(int o)
         }
     } else {
         s_quit_ask = 0;
-        remap_cancel();                  /* [remap] a binding being changed: dropped */
+        remap_cancel();                 /* [remap] a binding being changed: dropped */
         menu_closed();                   /* [menu-e] no compare line, no sub-page */
         if (s_imgui_ready) {
             ImGuiIO& io = ImGui::GetIO();
@@ -696,23 +746,59 @@ static void toggle_fullscreen(void)
 }
 
 /* The menu's pages: the settings pages, then Cheats (always the last one) when the title
- * has any. A new settings page goes before it: TAB_CHEATS is the number of settings pages
- * ([light] Lighting = 5, [fx] Effects = 6). */
-enum { TAB_MODS = 7, TAB_UPDATE = 8, TAB_CHEATS = 9, TAB_ABOUT = 10, MENU_TABS = TAB_CHEATS };   /* [mods] Mods, [update] Update before Cheats */
-/* [about] About is the rail's last icon, after Cheats: s_tab counts along the rail, tab_page
- * names the page there (without cheats, About sits where Cheats would). */
-static int tab_count(void) { return TAB_CHEATS + (vk_overlay_cheats_count() > 0 ? 1 : 0) + 1; }
-static int tab_page(int t) { return t >= tab_count() - 1 ? TAB_ABOUT : t; }
+ * has any. A new settings page goes before it: TAB_CHEATS is the number of pages before it
+ * ([light] Lighting = 5, [fx] Effects = 6, [trophies] Trophies = 9: a list, no settings). */
+enum { TAB_MODS = 7, TAB_UPDATE = 8, TAB_TROPHIES = 9, TAB_CHEATS = 10, TAB_ABOUT = 11, MENU_TABS = TAB_CHEATS };   /* [mods] Mods, [update] Update before Cheats */
+/* [menu-g] The menu's GROUPS (2026-11-25): what the player picks in the left
+ * column, named for what a player looks for ("Detail distance" sits in World detail, not deep in Graphics).
+ * Each group shows rows of one or two pages (kPageFn, vk_overlay_menu.inc): ids NULL = all of the page's
+ * rows, "a,b" = those ids, "-a,b" = all but those, "*" = the page's rows that no other group lists.
+ * Pages stay the census's unit (every setting has a row); a group only picks which rows it shows.
+ * s_tab counts along the visible groups (Cheats only when the title has cheats). */
+struct MGroup { const char* name; const char* key; int page; const char* ids; int page2; const char* ids2; };
+static const MGroup kGroups[] = {
+    { "Display",            "display",    0,            "-theme",                       -1, NULL },
+    { "Resolution",         "resolution", 1,            "res,upmode,uptech,up,sharpen", -1, NULL },
+    { "Image quality",      "image",      1,            "*",                            -1, NULL },
+    { "World detail",       "detail",     1,            "detail,trim,shlod",            -1, NULL },
+    { "Lighting",           "lighting",   5,            NULL,                           -1, NULL },
+    { "Effects",            "effects",    6,            NULL,                           -1, NULL },
+    { "Controls",           "controls",   3,            NULL,                           -1, NULL },
+    { "Audio and language", "audio",      2,            NULL,                           -1, NULL },
+    { "Interface",          "interface",  0,            "theme",                         4, NULL },
+    { "Mods",               "mods",       TAB_MODS,     NULL,                           -1, NULL },
+    { "Cheats",             "cheats",     TAB_CHEATS,   NULL,                           -1, NULL },
+    { "Trophies",           "trophies",   TAB_TROPHIES, NULL,                           -1, NULL },
+    { "Update",             "update",     TAB_UPDATE,   NULL,                           -1, NULL },
+    { "About",              "about",      TAB_ABOUT,    NULL,                           -1, NULL },
+};
+enum { N_GROUPS = (int)(sizeof kGroups / sizeof kGroups[0]) };
+static bool grp_shown(int g) { return kGroups[g].page != TAB_CHEATS || vk_overlay_cheats_count() > 0; }
+static int tab_count(void) { int n = 0; for (int g = 0; g < N_GROUPS; g++) n += grp_shown(g) ? 1 : 0; return n; }
+static const MGroup& grp(int t)
+{
+    for (int g = 0, k = 0; g < N_GROUPS; g++) if (grp_shown(g)) { if (k == t) return kGroups[g]; k++; }
+    return kGroups[0];
+}
+static int tab_page(int t) { return grp(t).page; }
+static bool grp_has_page(int t, int p) { return grp(t).page == p || grp(t).page2 == p; }
+static int grp_of_page(int p)
+{
+    for (int t = 0; t < tab_count(); t++) if (grp(t).page == p) return t;
+    for (int t = 0; t < tab_count(); t++) if (grp(t).page2 == p) return t;
+    return 0;
+}
 
 static int tab_from_name(const char* e)
 {
-    static const char* const names[TAB_CHEATS + 1] = { "display", "graphics", "audio", "controls", "hud", "lighting", "effects", "mods", "update", "cheats" };
+    static const char* const names[TAB_CHEATS + 1] = { "display", "graphics", "audio", "controls", "hud", "lighting", "effects", "mods", "update", "trophies", "cheats" };
     if (!e || !*e) return -1;
     if (e[0] >= '0' && e[0] <= '9') { const int t = atoi(e); return t >= 0 && t < tab_count() ? t : 0; }
-    if (!SDL_strcasecmp(e, "about")) return tab_count() - 1;   /* [about] */
-    for (int i = 0; i < tab_count() - 1; i++) if (!SDL_strcasecmp(e, names[i])) return i;
-    if (!SDL_strcasecmp(e, "performance") || !SDL_strcasecmp(e, "perf")) return 4;
-    if (!SDL_strcasecmp(e, "language") || !SDL_strcasecmp(e, "lang")) return 2;   /* Audio holds Language */
+    for (int t = 0; t < tab_count(); t++) if (!SDL_strcasecmp(e, grp(t).key)) return t;
+    for (int i = 0; i <= TAB_CHEATS; i++) if (!SDL_strcasecmp(e, names[i])) return grp_of_page(i);
+    if (!SDL_strcasecmp(e, "performance") || !SDL_strcasecmp(e, "perf")) return grp_of_page(4);
+    if (!SDL_strcasecmp(e, "language") || !SDL_strcasecmp(e, "lang")) return grp_of_page(2);   /* Audio holds Language */
+    if (!SDL_strcasecmp(e, "achievements")) return grp_of_page(TAB_TROPHIES);
     return -1;
 }
 
@@ -761,6 +847,7 @@ static void script_poll(double now)
         else if (!SDL_strncasecmp(w, "bind=", 5)) remap_script(w + 5);   /* [remap] "bind=cross=key:F17", "bind=reset" */
         else if (!SDL_strncasecmp(w, "sub=", 4) || !SDL_strncasecmp(w, "focus=", 6) || !SDL_strncasecmp(w, "nav=", 4) ||
                  !SDL_strncasecmp(w, "split=", 6)) menu_script(w);            /* [menu-e] sub=remap|zip|notes|none, focus=<row id>, nav=<key>, split=<0..1> */
+        else if (!SDL_strncasecmp(w, "trophy=", 7)) vk_overlay_trophy(atoi(w + 7));   /* [trophies] the popup of trophy <id>, a preview: nothing unlocks */
         else if (!SDL_strcasecmp(w, "preset=low")) lowend_preset(true);       /* (lowend) the Graphics page's buttons */
         else if (!SDL_strcasecmp(w, "preset=standard")) lowend_preset(false);
         else { const int t = tab_from_name(w); if (t >= 0) s_tab_want = t; set_open(1); }
@@ -869,7 +956,7 @@ static double s_last_present;
 struct Stats { double fps, avg_ms, max_ms, low1_fps; bool valid; };
 static Stats  s_stats;
 
-struct CpuSample { float proc_pct, cores, rsx_pct, top_pct; int busy, ncpu; bool valid; };
+struct CpuSample { float proc_pct, cores, rsx_pct, top_pct; int busy, ncpu; bool valid; char top_name[24]; };
 static std::mutex s_cpu_lock;
 static CpuSample s_cpu;
 
@@ -879,11 +966,27 @@ static CpuSample s_cpu;
 static volatile LONG s_cpu_want;
 static HANDLE s_cpu_thread;
 static DWORD  s_rsx_tid;
+static int    s_cpu_log;                /* (mainperf) PS3_CPU_THREADS_LOG=<s>: the busiest threads to stderr every <s> s */
+/* (mainperf) the thread's description (SetThreadDescription), else "tid <n>": the HUD's "top" by name */
+static void thread_label(HANDLE h, DWORD tid, char* out, size_t cap)
+{
+    typedef HRESULT (WINAPI *gd_fn)(HANDLE, PWSTR*);
+    static gd_fn gd = (gd_fn)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription");
+    out[0] = 0;
+    PWSTR w = NULL;
+    if (gd && SUCCEEDED(gd(h, &w)) && w) {
+        size_t i = 0;
+        for (; w[i] && i + 1 < cap; i++) out[i] = (w[i] < 128) ? (char)w[i] : '?';
+        out[i] = 0;
+        LocalFree(w);
+    }
+    if (!out[0]) snprintf(out, cap, "tid %lu", (unsigned long)tid);
+}
 static unsigned long long ft64(const FILETIME& f) { return ((unsigned long long)f.dwHighDateTime << 32) | f.dwLowDateTime; }
 static DWORD WINAPI cpu_thread_main(LPVOID)
 {
     enum { TN = 512 };
-    struct Th { DWORD tid; HANDLE h; unsigned long long last; bool seen; };
+    struct Th { DWORD tid; HANDLE h; unsigned long long last; bool seen; char name[24]; float pct; };
     static Th th[TN];
     int n = 0;
     SYSTEM_INFO si; GetSystemInfo(&si);
@@ -893,10 +996,11 @@ static DWORD WINAPI cpu_thread_main(LPVOID)
     int ticks = 0;
     for (;;) {
         Sleep(1000);
-        if (!s_cpu_want) { p_last = 0; continue; }
+        if (!s_cpu_want && !s_cpu_log) { p_last = 0; continue; }
         FILETIME c, x, k, u, nowf;
         GetSystemTimeAsFileTime(&nowf);
         const unsigned long long wall = ft64(nowf);
+        const bool relabel = (ticks % 5) == 0;   /* names change (rename, late SetThreadDescription) */
         if ((ticks++ % 5) == 0) {        /* new threads every 5 s */
             HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if (snap != INVALID_HANDLE_VALUE) {
@@ -908,7 +1012,8 @@ static DWORD WINAPI cpu_thread_main(LPVOID)
                     if (have || n >= TN) continue;
                     HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
                     if (!h) continue;
-                    th[n].tid = te.th32ThreadID; th[n].h = h; th[n].seen = false;
+                    th[n].tid = te.th32ThreadID; th[n].h = h; th[n].seen = false; th[n].pct = 0;
+                    thread_label(h, te.th32ThreadID, th[n].name, sizeof th[n].name);
                     th[n].last = (GetThreadTimes(h, &c, &x, &k, &u)) ? ft64(k) + ft64(u) : 0;
                     n++;
                 }
@@ -937,14 +1042,34 @@ static DWORD WINAPI cpu_thread_main(LPVOID)
             const unsigned long long t = ft64(k) + ft64(u);
             if (span > 0 && th[i].seen) {
                 const float pct = (float)((double)(t - th[i].last) * 100.0 / span);
+                th[i].pct = pct;
+                if (relabel) thread_label(th[i].h, th[i].tid, th[i].name, sizeof th[i].name);
                 if (th[i].tid == s_rsx_tid) cs.rsx_pct = pct;
-                else if (pct > cs.top_pct) cs.top_pct = pct;
+                else if (pct > cs.top_pct) { cs.top_pct = pct; snprintf(cs.top_name, sizeof cs.top_name, "%s", th[i].name); }
                 if (pct >= 80.0f) cs.busy++;
             }
             th[i].last = t; th[i].seen = true;
             i++;
         }
         wall_last = wall;
+        if (s_cpu_log > 0 && span > 0 && (ticks % s_cpu_log) == 0) {   /* (mainperf) the six busiest, by name */
+            int idx[6], k = 0;
+            for (int j = 0; j < 6; j++) {
+                int b = -1;
+                for (int i = 0; i < n; i++) {
+                    bool used = false;
+                    for (int q = 0; q < k; q++) if (idx[q] == i) used = true;
+                    if (!used && (b < 0 || th[i].pct > th[b].pct)) b = i;
+                }
+                if (b < 0) break;
+                idx[k++] = b;
+            }
+            char line[512]; int o = snprintf(line, sizeof line, "[cpu-threads] proc %.0f%% (%.1f cores):", cs.proc_pct, cs.cores);
+            for (int q = 0; q < k && o < (int)sizeof line - 48; q++)
+                o += snprintf(line + o, sizeof line - o, " %s%s=%.0f%%", th[idx[q]].name,
+                              th[idx[q]].tid == s_rsx_tid ? "(present)" : "", th[idx[q]].pct);
+            fprintf(stderr, "%s\n", line);
+        }
         std::lock_guard<std::mutex> g(s_cpu_lock);
         s_cpu = cs;
     }
@@ -1233,11 +1358,17 @@ static const char* const kAniso[] = { "1", "2", "4", "8", "16" };
 /* [wide] PS3RECOMP_ASPECT (vk_postfx.c ps3_aspect_wanted, docs/WIDESCREEN.md) */
 static const char* const kAspect[] = { "16:9", "auto", "21:9", "32:9", "16:10" };
 static const char* const kUp[] = { "fsr", "cas", "bilinear" };   /* VK_POSTFX_UP_* order */
+/* [up] PS3RECOMP_UPSCALE_MODE (vk_postfx.c): the share of the window's height the game is drawn at */
+static const char* const kUpMode[] = { "off", "100", "ultra", "quality", "balanced", "performance" };   /* [dlaa] "100": older builds read it too */
+/* [up] PS3RECOMP_UPSCALER (vk_postfx_upscaler) */
+static const char* const kUpTech[] = { "auto", "fsr1", "fsr3", "dlss" };   /* menu index i = setting (i + 3) % 4 */
 /* (dofov) PS3RECOMP_DOF (rsx_draw_engine.c): the game's depth of field */
 static const char* const kDof[] = { "1", "play", "0" };
 /* (dofov) PS3_FOV: the field of view, percent of the game's own (the title's cheats.cpp; 100 = the game's) */
 enum { kFovMin = 70, kFovMax = 130 };
 static const double kFovGameV = 0.9;   /* the free camera's vertical field of view in play, rad (NOTES.md) */
+/* [lod] PS3RECOMP_DETAIL_DISTANCE: how far the game's detailed models reach (the title's cheats.cpp; normal = the game's) */
+static const char* const kDetail[] = { "low", "normal", "high", "ultra" };
 /* (The rows' short names, as the menu shows them, are in vk_overlay_menu.inc [menu-e].) */
 
 struct Ui {
@@ -1246,9 +1377,14 @@ struct Ui {
     bool fullscreen;
     bool capture;               // PS3RECOMP_VK_CAPTURE_FRIENDLY (GitHub #51)
     int aa, scale, aniso, upscale; float sharpen;
+    int upmode;               /* [up] index in kUpMode */
+    int uptech;               /* [up] index in kUpTech */
     int dof;                  /* (dofov) the game's depth of field: index in kDof (rsx_draw_engine.c ENG_DOF_BLEND_FP) */
     bool edge_blur;           /* the game's own edge blur (the same pass) */
     int fov;                  /* (dofov) PS3_FOV: percent of the game's field of view (kFovMin..kFovMax) */
+    int shadow_lod;           /* (deck) 0 = the game's far shadow detail, 1 = reduced (PS3RECOMP_SHADOW_LOD=20) */
+    int detail;               /* [lod] index in kDetail; -1 = another value (a number: env / file) */
+    bool hdtex;               /* (hdtex) */
     int mesh_trim;            /* [trim]/[edgevp] 0 = the game's culling at the render resolution,
                                * 1 = off (whole meshes; the default: tools/spu_patches.txt), 2 = the PS3's 720p culling */
     int aspect;               /* [wide] index in kAspect; -1 = another value (env / file) */
@@ -1282,12 +1418,19 @@ static void ui_load(void)
       s_ui.aa = a == VK_POSTFX_AA_SMAA ? 2 : a == VK_POSTFX_AA_FXAA ? 1 : 0; }
     s_ui.sharpen = vk_postfx_sharpen();
     s_ui.upscale = vk_postfx_upscale();
+    { const int p = vk_postfx_upscale_mode();   /* [up] */
+      s_ui.upmode = !p ? 0 : p >= 100 ? 1 : p >= 77 ? 2 : p >= 67 ? 3 : p >= 59 ? 4 : 5; }
+    s_ui.uptech = (vk_postfx_upscaler_setting() + 1) % 4;   /* [up] setting 3 (Auto) = row 0 */
     { const char* e = getenv(kVar[V_DOF]);   /* (dofov) 1/unset on, play = off in gameplay, 0 off */
       s_ui.dof = !e || !*e ? 0 : !strcmp(e, "0") ? 2 : (!strcmp(e, "play") || !strcmp(e, "gameplay") || !strcmp(e, "2")) ? 1 : 0; }
     { const char* e = getenv(kVar[V_FOV]);   /* (dofov) */
       int f = e && *e ? atoi(e) : 100;
       s_ui.fov = f < kFovMin ? kFovMin : f > kFovMax ? kFovMax : f; }
+    { const char* e = getenv(kVar[V_DETAIL]);   /* [lod] */
+      s_ui.detail = (!e || !*e) ? 1 : pick(e, kDetail, 4, -1); }
+    { const char* e = getenv(kVar[V_HDTEX]); s_ui.hdtex = e && e[0] && e[0] != '0'; }   /* (hdtex) */
     { const char* e = getenv(kVar[V_EDGE_BLUR]); s_ui.edge_blur = !(e && !strcmp(e, "0")); }
+    { const char* e = getenv(kVar[V_SHADOW_LOD]); s_ui.shadow_lod = e && atof(e) > 1.0 ? 1 : 0; }   /* (deck) */
     { const int t = spu_patch_find("mesh_trim");   /* [trim] what the SPU code runs now */
       const bool culls = t < 0 || spu_patch_alt(t) == 0;
       const char* e = getenv(kVar[V_EDGE_VP]);       /* [edgevp] culling at the render resolution */
@@ -1539,7 +1682,9 @@ static void pads_refresh(double now)
     s_pads_t = now;
     /* cellPad's list of the controllers on its ports: asking SDL here takes
      * its joystick lock, which a controller being opened holds for as long
-     * as the open takes (this is the thread that presents). */
+     * as the open takes (this is the thread that presents). (It also keeps
+     * this thread out of sdl2-compat's unlocked joystick list: cellPad.c,
+     * cellPad_host_sdl_trylock.) */
     s_n_pads = cellPad_host_controller_names(s_pads, 4);
 }
 
@@ -1580,7 +1725,7 @@ static void stats_lines(bool compact)
         { std::lock_guard<std::mutex> g(s_cpu_lock); cs = s_cpu; }
         if (cs.valid) {
 #ifdef _WIN32
-            ImGui::Text("CPU %.0f%%  RSX %.0f%%  top %.0f%%", cs.proc_pct, cs.rsx_pct, cs.top_pct);
+            ImGui::Text("CPU %.0f%%  RSX %.0f%%  top %.0f%% %s", cs.proc_pct, cs.rsx_pct, cs.top_pct, cs.top_name);   /* (mainperf) + its name */
             if (!compact) ImGui::Text("%.1f of %d logical cores in use, %d thread(s) at 80%% or more", cs.cores, cs.ncpu, cs.busy);
 #else
             ImGui::Text("CPU %.1f cores", cs.cores);
@@ -1697,7 +1842,7 @@ static void pics_release_all(void)
 /* Once a frame, after ImGui::NewFrame (render thread, ImGui lock held). */
 static void pics_tick(void)
 {
-    if (!s_open || s_tab != TAB_MODS) { if (!s_pics.empty() || !s_pic_paths.empty()) pics_release_all(); }
+    if (!s_open || tab_page(s_tab) != TAB_MODS) { if (!s_pics.empty() || !s_pic_paths.empty()) pics_release_all(); }
     for (size_t i = 0; i < s_pics_dying.size(); ) {
         ImTextureData* t = s_pics_dying[i];
         if (t->Status == ImTextureStatus_Destroyed) {
@@ -1838,6 +1983,7 @@ static void quit_confirm(void)
 #include "vk_overlay_lowend.inc"  /* (lowend) the automatic choice for small cards, the Graphics presets */
 
 #include "vk_overlay_menu.inc"  /* [menu-e] the settings menu, design E: rows, rail, info card */
+#include "vk_overlay_trophies.inc"  /* [trophies] the unlock popup, the grade badges, the icons (the page: vk_overlay_menu.inc) */
 
 static void draw_hud(void)
 {
@@ -1891,6 +2037,61 @@ static void draw_notices(double now)
     }
 }
 
+/* The movie skip ring (libs/game/inf2_movie_skip.c): bottom right, small, semi-transparent; the button that
+ * fills it in its middle (START / CROSS glyph, a key's name, or the mouse). Holding the left mouse button on it
+ * fills it too. Nothing is drawn while its alpha is 0 (the mouse still counts there). */
+static void draw_movie_ring(void)
+{
+    float fill = 0.0f, alpha = 0.0f;
+    int glyph = -1;
+    if (!inf2_movie_skip_ring(&fill, &alpha, &glyph)) { inf2_movie_skip_mouse(0); return; }
+    const ImGuiIO& io = ImGui::GetIO();
+    const float r = S(24.0f);
+    /* above the notices when they show (they sit in the same corner) */
+    const float lift = (s_notice_until > now_s() && !(s_hud_corner == 3 && !s_open)) ? S(52.0f) : 0.0f;
+    const ImVec2 c(io.DisplaySize.x - S(22.0f) - r, io.DisplaySize.y - S(22.0f) - r - lift);
+    { int mx = 0, my = 0;
+      const uint32_t mb = SDL_GetMouseState(&mx, &my);
+      SDL_Window* w = (SDL_Window*)s_vk.sdl_window;
+      const bool focus = w && SDL_GetMouseFocus() == w;
+      const float dx = (float)mx - c.x, dy = (float)my - c.y;
+      inf2_movie_skip_mouse(focus && (mb & SDL_BUTTON_LMASK) && dx * dx + dy * dy <= r * r * 2.25f); }
+    if (alpha <= 0.01f) return;
+    if (glyph < 0) {   /* before a press: the controller's CROSS when one is plugged in, else Enter */
+        char names[2][128];
+        glyph = cellPad_host_controller_names(names, 2) > 0 ? 0 : 2;
+    }
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const auto col = [alpha](int r8, int g8, int b8, float a) { return IM_COL32(r8, g8, b8, (int)(255.0f * a * alpha)); };
+    const float th = S(4.0f);
+    dl->AddCircleFilled(c, r + th * 0.5f, col(0, 0, 0, 0.45f), 48);
+    dl->AddCircle(c, r - th * 0.5f, col(255, 255, 255, 0.25f), 48, th);
+    if (fill > 0.0f) {
+        const float a0 = -IM_PI * 0.5f;
+        dl->PathArcTo(c, r - th * 0.5f, a0, a0 + 2.0f * IM_PI * (fill < 1.0f ? fill : 1.0f), 48);
+        dl->PathStroke(col(255, 255, 255, 0.95f), 0, th);
+    }
+    const float g = r * 0.42f;
+    switch (glyph) {
+    case 0: {   /* CROSS: the PlayStation blue x */
+        const ImU32 x = col(124, 178, 232, 1.0f);
+        dl->AddLine(ImVec2(c.x - g, c.y - g), ImVec2(c.x + g, c.y + g), x, S(3.0f));
+        dl->AddLine(ImVec2(c.x - g, c.y + g), ImVec2(c.x + g, c.y - g), x, S(3.0f));
+        break; }
+    case 1:     /* START: the pad's right-pointing triangle */
+        dl->AddTriangleFilled(ImVec2(c.x - g * 0.8f, c.y - g), ImVec2(c.x - g * 0.8f, c.y + g), ImVec2(c.x + g, c.y),
+                              col(255, 255, 255, 0.95f));
+        break;
+    default: {  /* a key's name, or the mouse */
+        static const char* const kName[] = { "", "", "Enter", "Esc", "Space", "Click" };
+        const char* t = kName[glyph >= 2 && glyph <= 5 ? glyph : 2];
+        const float fs = ImGui::GetFontSize() * 0.8f;
+        const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, t);
+        dl->AddText(ImGui::GetFont(), fs, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), col(255, 255, 255, 0.95f), t);
+        break; }
+    }
+}
+
 /* The controller, as cellPad saw it before holding the game's copy neutral. */
 static void feed_pad(ImGuiIO& io)
 {
@@ -1905,6 +2106,12 @@ static void feed_pad(ImGuiIO& io)
     const uint32_t raw = g_pad_overlay_raw;
     for (const auto& r : kRaw) if (raw >> r.sdl & 1u) b |= r.pad;
     b |= (uint16_t)g_pad_overlay_inject;   /* [saves] PAD_SCRIPT / PAD_FILE while a system dialog holds the pad */
+    /* [menu-g] what was held when the menu opened (F2's L3+R3, a test's press) counts
+     * only once it was let go: it must not also act in the menu on its first frame */
+    { static uint16_t held;
+      if (s_open_held) { held = b; s_open_held = false; }
+      held &= b;
+      b &= (uint16_t)~held; }
     int lx = (nav >> 16) & 255, ly = (nav >> 24) & 255, ry = (nav2 >> 8) & 255;
     if (!vk_overlay_saves_active() && remap_pad_hold(b)) { b = 0; lx = ly = ry = 128; }   /* [remap] a press is awaited: not the menu's */
     io.AddKeyEvent(ImGuiKey_GamepadDpadUp,    (b & PAD_UP) != 0);
@@ -1968,6 +2175,8 @@ extern "C" void vk_overlay_attach(const vk_overlay_attach_info* info)
       if (di >= 0 && SDL_GetCurrentDisplayMode(di, &dm) == 0) s_refresh_hz = dm.refresh_rate; }
 #ifdef _WIN32
     s_rsx_tid = GetCurrentThreadId();   /* the thread that presents */
+    { const char* e = getenv("PS3_CPU_THREADS_LOG"); s_cpu_log = e ? atoi(e) : 0;
+      if (s_cpu_log > 0) { cpu_want(true); cpu_want(false); } }   /* starts the sampler; s_cpu_log keeps it sampling */
 #endif
     script_load();
     s_enabled = true;
@@ -2024,6 +2233,21 @@ static bool fb_for(uint32_t idx, VkImage image, VkExtent2D ext)
     return true;
 }
 
+/* (ft1) PS3_LIVEAB's HUD value, when it sets one (bench only); back to the HUD's own state when it ends. Called by the
+ * present (rsx_vulkan_backend.c vk_liveab_frame) every frame: the draw entry below only runs while the overlay is active. */
+extern "C" void vk_overlay_liveab_hud(void)
+{
+    if (!s_enabled) return;
+    static int s_own = -1;   /* the HUD's state before the in-run A/B first changed it */
+    const int lab = g_ps3_lab[PS3_LAB_HUD];
+    if (lab >= 0) {
+        if (s_own < 0) s_own = s_hud ? 1 : 0;
+        if ((lab != 0) != (s_hud != 0)) { set_hud(lab != 0); fprintf(stderr, "[overlay] HUD %s (PS3_LIVEAB)\n", lab ? "on" : "off"); }
+    } else if (s_own >= 0) {
+        if ((s_own != 0) != (s_hud != 0)) set_hud(s_own != 0);
+        s_own = -1;
+    }
+}
 extern "C" int vk_overlay_draw(VkCommandBuffer cmd, uint32_t index, VkImage image, VkExtent2D ext,
                                VkImageLayout layout, VkPipelineStageFlags stage, VkAccessFlags access)
 {
@@ -2038,10 +2262,11 @@ extern "C" int vk_overlay_draw(VkCommandBuffer cmd, uint32_t index, VkImage imag
     const double dt = s_last_present > 0 ? now - s_last_present : 1.0 / 60.0;
     s_last_present = now;
     if (s_hud || s_open) stats_tick(now);
-    cpu_want((s_hud && s_hud_cpu) || (s_open && s_tab == 4));
+    cpu_want((s_hud && s_hud_cpu) || (s_open && (grp_has_page(s_tab, 4) || grp_has_page(s_tab, 1))));   /* 1: [up] the upscaler rows' fps note */
     const bool notices = s_notice_until > now;
+    const bool movie = inf2_movie_open_now() != 0;   /* the movie skip ring */
     update_active();
-    if (!s_open && !s_hud && !notices) { s_last_present = 0; s_stats_t0 = 0; cpu_want(false); return 0; }
+    if (!s_open && !s_hud && !notices && !movie) { s_last_present = 0; s_stats_t0 = 0; cpu_want(false); return 0; }
 
     if (!s_imgui_ready && !imgui_setup()) { s_failed = true; update_active(); return 0; }
     if (s_vk_ready && s_rp_format != s_sc_format) {   /* a new swapchain format: rebuild the renderer */
@@ -2097,7 +2322,10 @@ extern "C" int vk_overlay_draw(VkCommandBuffer cmd, uint32_t index, VkImage imag
     pics_tick();                     /* [modsui] the mods' pictures: made, or freed off the Mods page */
     if (s_open) draw_menu(now);
     else if (s_hud) draw_hud();
-    if (notices) draw_notices(now);
+    trophies_tick(now);              /* [trophies] the icons: loaded, or freed when nothing shows them */
+    if (notices) { draw_notices(now); draw_trophy_popup(now); }
+    if (movie) draw_movie_ring();
+    else inf2_movie_skip_mouse(0);
     ImGui::Render();
 
     /* Save a change made in the menu soon after it, not only when it closes. */

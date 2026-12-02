@@ -293,6 +293,11 @@ def info(path):
             out["problem"] = "its PARAM.SFO can't be read"
             return out
         describe(s, out)
+        if out["layout"] == "psn":
+            # a PSN copy in a PS3_GAME folder made by hand (the README's way before v0.5.6): found as a disc, but its
+            # title folder's part is that PS3_GAME folder itself. Copying the folder above it made game/disc/PS3_GAME/
+            # ps3_game/... and the game found neither PARAM.SFO nor its archives (GitHub #77)
+            out["source"] = root
         out["bytes"] = tree_bytes(out["source"])
         if lay == "disc":
             hdr = b""
@@ -563,6 +568,37 @@ def run_ps3tool(py, tool, args, what, env=None, watch=None):
     say(f"  {what}: unpacked ({time.time() - t0:.0f} s)")
 
 
+def merge_up(src, dst):
+    """src's entries moved into dst (a rename, nothing copied); an entry dst already has stays as it is there"""
+    for name in os.listdir(src):
+        s, d = os.path.join(src, name), os.path.join(dst, name)
+        if not os.path.exists(d):
+            os.replace(s, d)
+        elif os.path.isdir(s) and os.path.isdir(d):
+            merge_up(s, d)
+
+
+def unnest_psn(disc):
+    """An install made before the GitHub #77 fix: game/disc/PS3_GAME/ps3_game/{PARAM.SFO, USRDIR, ...} (a PSN copy in
+    a PS3_GAME folder made by hand, copied with the folder above it). Its files are moved up one level, into the
+    port's own copy (never the player's folder); what a player already copied up by hand is kept. True = repaired."""
+    pg = os.path.join(disc, "PS3_GAME")
+    if not os.path.isdir(pg) or os.path.isfile(os.path.join(pg, "PARAM.SFO")):
+        return False
+    try:
+        inner = [os.path.join(pg, d) for d in os.listdir(pg)
+                 if d.upper() == "PS3_GAME" and os.path.isfile(os.path.join(pg, d, "PARAM.SFO"))]
+    except OSError:
+        return False
+    if len(inner) != 1:
+        return False
+    merge_up(inner[0], pg)
+    shutil.rmtree(inner[0], ignore_errors=True)   # only what game/disc/PS3_GAME already had a copy of is left in it
+    say(f"  your game: game/disc/PS3_GAME/{os.path.basename(inner[0])} moved up one folder (an older Setup put it "
+        "there, GitHub #77)")
+    return True
+
+
 def do_import(a):
     src = info(a.source)
     if src["problem"]:
@@ -571,6 +607,7 @@ def do_import(a):
     disc = os.path.join(game, "disc")
     if os.path.islink(disc) or (os.name == "nt" and os.path.isdir(disc) and is_junction(disc)):
         raise Fail(f"{disc} is a link to another folder: Setup replaces it with a copy itself (setup_build), not here")
+    unnest_psn(disc)
     title = src["title"]
     os.makedirs(game, exist_ok=True)
     if src["kind"] == "folder" and os.path.normcase(os.path.abspath(src["source"])) in (os.path.normcase(disc),

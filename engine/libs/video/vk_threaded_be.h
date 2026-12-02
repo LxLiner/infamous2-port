@@ -52,7 +52,12 @@
 #ifndef PS3RECOMP_VK_THREADED_BE_H
 #define PS3RECOMP_VK_THREADED_BE_H
 
+#if defined(_WIN32) || defined(__linux__)   /* (deck) Linux: with vk_threaded_rec.h's worker */
 #ifdef _WIN32
+#define TQ_ALIGN16 __declspec(align(16))
+#else
+#define TQ_ALIGN16 __attribute__((aligned(16)))
+#endif
 
 static rsx_draw_backend s_bt_real;   /* the backend's own entry points */
 static rsx_draw_backend s_bt_be;     /* the thunks the engine calls */
@@ -300,6 +305,27 @@ static void bt_set_hud(void* u, int hud, u32 target_w)
     if (!a) { bt_forget(); s_bt_real.set_hud(s_bt_real.user, hud, target_w); return; }
     a->hud = hud; a->w = target_w; bt_commit(a);
 }
+/* [up] the composite flag, in ring order */
+typedef struct { int on; } bt_a_comp;
+static void bt_x_set_composite(const u8* p) { BT_A(bt_a_comp, p); s_bt_real.set_composite(s_bt_real.user, a->on); }
+static void bt_set_composite(void* u, int on)
+{
+    (void)u;
+    bt_a_comp* a = (bt_a_comp*)bt_rec(bt_x_set_composite, sizeof *a);
+    if (!a) { bt_forget(); s_bt_real.set_composite(s_bt_real.user, on); return; }
+    a->on = on; bt_commit(a);
+}
+
+/* [up] the frame's camera, in ring order */
+typedef struct { float d[32]; } bt_a_cam;
+static void bt_x_set_camera(const u8* p) { BT_A(bt_a_cam, p); s_bt_real.set_camera(s_bt_real.user, a->d); }
+static void bt_set_camera(void* u, const float d[32])
+{
+    (void)u;
+    bt_a_cam* a = (bt_a_cam*)bt_rec(bt_x_set_camera, sizeof *a);
+    if (!a) { bt_forget(); s_bt_real.set_camera(s_bt_real.user, d); return; }
+    memcpy(a->d, d, sizeof a->d); bt_commit(a);
+}
 
 typedef struct { u32 surface; float rgba[4]; } bt_a_clearc;
 static void bt_x_clear_color(const u8* p) { BT_A(bt_a_clearc, p); s_bt_real.clear_color(s_bt_real.user, a->surface, a->rgba); }
@@ -356,7 +382,7 @@ static void bt_bind_ps_constants(void* u, const void* data, u32 bytes)
 /* The backend keeps `rows` until the draw: on the worker, the copied rows go
  * into a buffer of its own (at their row offsets), live until the next bind. */
 #define BT_VS_ROWS 1024u
-static __declspec(align(16)) u8 s_bt_vsrows[BT_VS_ROWS * 16u];
+static TQ_ALIGN16 u8 s_bt_vsrows[BT_VS_ROWS * 16u];
 typedef struct { u32 first, count, tail_bytes, total_bytes, has; u32 pad; u8 tail[64]; } bt_a_vsr;   /* then count rows */
 static void bt_x_bind_vs_constants_range(const u8* p)
 {
@@ -523,6 +549,7 @@ static const rsx_draw_backend* vk_bt_install(const rsx_draw_backend* real)
     BT_SET(light_pass) BT_SET(ssao_pass) BT_SET(ssao_half_depth) BT_SET(vbuf_create) BT_SET(vbuf_release) BT_SET(draw_vbuf)
     BT_SET(image_load) BT_SET(image_save) BT_SET(set_hud) BT_SET(set_depth_bias) BT_SET(set_depth_clamp)
     BT_SET(draw_vbuf_ib) BT_SET(vbuf_prefetch) BT_SET(vs_constants_gen)
+    BT_SET(set_composite) BT_SET(set_camera)   /* [up] */
 #undef BT_SET
     /* (fastdraw) the fast record reads the worker's backend state: the engine
      * sends draw_vbuf_ib instead (through its thunk) */

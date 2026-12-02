@@ -88,6 +88,8 @@ void  rsx_fp_set_wpos_scale(float scale);
  * and y divide back by their own factors. (1, 1) is the default. */
 void  rsx_fp_set_wpos_scale_xy(float sx, float sy);
 float rsx_fp_wpos_scale(void);
+void  rsx_fp_set_wpos_live(int on);   /* [live] buffered programs read the scale from fp_alpha.w */
+float rsx_fp_wpos_inv_y(void);       /* [live] what the draw engine writes to fp_alpha.w */
 float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format);
 
 /* Scale texel-space (RSX_TEX_FMT_UNNORM) coordinates into HLSL's 0..1 range.
@@ -246,6 +248,11 @@ int rsx_fp_apply_alpha_aa(char* hlsl, u32 out_size, u32 func, int no_cov);
  * calls); a no-op without `_rsx_alod`. 1 applied, 0 nothing to do, -1 no room
  * (the text is unchanged: the caller must not build it). */
 int rsx_fp_alpha_aa_lod(char* hlsl, u32 out_size);
+/* (dofres) PS3RECOMP_DOF_RES: every 2D Sample of the units in `units` reads
+ * the average of the texels that make up one guest texel (gw[u] x gh[u]: the
+ * size the guest gave that texture) round its tap. 1 applied, 0 nothing to
+ * do, -1 no room (the text is unchanged). */
+int rsx_fp_prefilter(char* hlsl, u32 out_size, u32 units, const u16* gw, const u16* gh);
 
 /* Plan one 256-byte-aligned allocation in a fence-retired PS constant ring.
  * Returns 1 when it fits, 0 when the caller must submit/wait/reset first, and

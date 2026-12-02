@@ -8,7 +8,7 @@ instead of 1.4 GB of build tools. Nothing here is game-derived: the engine exe h
         [--wheel <pycryptodome-X-cp39-abi3-win_amd64.whl>] [--release v0.6.0]
 
 Writes into --out:
-  Infamous2-engine-win-x64.zip     Infamous2Recomp.exe + SDL2.dll (the prebuilt engine)
+  Infamous2-engine-win-x64.zip     Infamous2Recomp.exe + SDL2.dll + nvngx_dlss.dll (the prebuilt engine; DLSS)
   llvm-<ver>-slim-win-x64.tar.xz   official LLVM: bin/clang.exe, bin/lld.exe, bin/llvm-profdata.exe,
                                    lib/clang/<maj>/include (the x86 headers), lib/clang/<maj>/lib/
                                    windows/clang_rt.profile-x86_64.lib (PGO), LICENSE.TXT. Unpacked by the
@@ -43,6 +43,9 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENGINE_FILES = ("Infamous2Recomp.exe", "SDL2.dll")
+# NVIDIA's DLSS: NGX loads it from the exe's folder; without it DLSS and DLAA fall back to FSR 1. An engine built with
+# the DLSS SDK (deps/dlss) has it beside the exe; rebuild_win.py copies whatever of these the engine zip holds.
+ENGINE_OPTIONAL = ("nvngx_dlss.dll", "amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll")   # DLSS; AMD FSR 3.1 / 4
 # clang's own headers a Windows x86-64 module build reads; the rest (other CPUs, GPUs, sanitizers,
 # module maps) is left out
 HDR_SKIP = ("__clang_cuda", "__clang_hip", "__clang_spirv", "altivec", "amdgpu", "andes", "arm",
@@ -147,12 +150,29 @@ def main():
     # ---- the engine
     check_engine_imports(a.engine_dir)
     eng = os.path.join(a.out, "Infamous2-engine-win-x64.zip")
+    files = list(ENGINE_FILES) + [n for n in ENGINE_OPTIONAL if os.path.isfile(os.path.join(a.engine_dir, n))]
+    if "nvngx_dlss.dll" not in files:
+        print("make_slim_assets: WARNING: no nvngx_dlss.dll beside the engine: players get no DLSS / DLAA (FSR 1 instead)")
+    else:   # NVIDIA's DLSS SDK license 2c: the DLL goes out under terms at least as protective as NVIDIA's own
+        lic = os.path.join(ROOT, "deps", "dlss", "LICENSE.txt")
+        if not os.path.isfile(lic):
+            raise SystemExit("make_slim_assets: nvngx_dlss.dll without deps/dlss/LICENSE.txt: its license must ship with it")
+        shutil.copy2(lic, os.path.join(a.engine_dir, "nvngx_dlss_LICENSE.txt"))
+        files.append("nvngx_dlss_LICENSE.txt")
+    if "amd_fidelityfx_upscaler_vk.dll" in files:   # AMD's FidelityFX license: its notice goes with the binaries
+        lic = os.path.join(ROOT, "deps", "fidelityfx-sdk-2.4.0", "docs", "license.md")
+        if not os.path.isfile(lic):
+            raise SystemExit("make_slim_assets: AMD's FSR DLLs without deps/fidelityfx-sdk-2.4.0/docs/license.md: its license must ship with them")
+        shutil.copy2(lic, os.path.join(a.engine_dir, "amd_fidelityfx_LICENSE.md"))
+        files.append("amd_fidelityfx_LICENSE.md")
+    else:
+        print("make_slim_assets: WARNING: no AMD FSR 3.1 DLLs beside the engine: FSR is the built-in FSR 2.2")
     with zipfile.ZipFile(eng, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for n in ENGINE_FILES:
+        for n in files:
             z.write(os.path.join(a.engine_dir, n), n)
     assets.append({"role": "engine", "name": os.path.basename(eng), "unpack": "zip", "into": "tools-cache\\slim\\engine",
-                   "contents": list(ENGINE_FILES),
-                   "files_sha256": {n: sha256(os.path.join(a.engine_dir, n)) for n in ENGINE_FILES}})
+                   "contents": files,
+                   "files_sha256": {n: sha256(os.path.join(a.engine_dir, n)) for n in files}})
 
     # ---- the toolchain
     clang = os.path.join(a.llvm, "bin", "clang.exe")

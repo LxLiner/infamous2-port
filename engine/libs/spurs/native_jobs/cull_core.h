@@ -34,9 +34,17 @@
 #include <immintrin.h>
 #include "../wws_njob.h"
 
-/* everything below is built for AVX2 + FMA (the lifted code this exe runs needs them already) */
+/* everything below is built for AVX2 + FMA (the lifted code this exe runs needs them already).
+ * (cpu-compat, 2026-11-30) NJ_V2: the same jobs again for a processor without AVX2 (job2xx_v2.c include the
+ * job2xx.c files with it): SSE4.1, the fused multiply-add in double (NJ_FMA below), the module descriptors
+ * named wws_nmod_2xx_v2; wws_njob.c takes that table by cpuid (ps3emu/ps3_cpu.h). */
+#if defined(NJ_V2)
+#define NJ_TARGET_PUSH _Pragma("clang attribute push(__attribute__((target(\"sse4.1,popcnt\"))), apply_to = function)")
+#else
+#define NJ_TARGET_PUSH _Pragma("clang attribute push(__attribute__((target(\"avx2,fma,sse4.1,bmi,bmi2,popcnt\"))), apply_to = function)")
+#endif
 #if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2,fma,sse4.1,bmi,bmi2,popcnt"))), apply_to = function)
+NJ_TARGET_PUSH
 #pragma STDC FP_CONTRACT OFF
 #endif
 
@@ -71,8 +79,27 @@ static inline F4 F4W(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return _m
 static inline F4 FMUL(F4 a, F4 b) { return _mm_mul_ps(a, b); }
 static inline F4 FADD(F4 a, F4 b) { return _mm_add_ps(a, b); }
 static inline F4 FSUB(F4 a, F4 b) { return _mm_sub_ps(a, b); }
-static inline F4 FMA_(F4 a, F4 b, F4 c) { return _mm_fmadd_ps(a, b, c); }    /* a*b + c, one rounding */
-static inline F4 FMS_(F4 a, F4 b, F4 c) { return _mm_fmsub_ps(a, b, c); }    /* a*b - c, one rounding */
+#if !defined(NJ_V2)
+static inline F4 NJ_FMA(F4 a, F4 b, F4 c) { return _mm_fmadd_ps(a, b, c); }
+#else
+/* a*b + c with one truncation, under cull_float_enter's MXCSR (RZ, FTZ, DAZ), without FMA3: in double, two
+ * lanes at a time. The product of two floats is exact in double; trunc24(trunc53(v)) = trunc24(v), so the
+ * RZ narrowing is the one truncation vfmadd makes. A result below 2^-126 stays below it (FTZ flushes the
+ * same lanes), DAZ reads a denormal operand as 0 in cvtps2pd too, cvtpd2ps raises overflow where vfmadd
+ * does, Inf*0 is invalid in double too (cull_float_leave's flags). It may also flag invalid where vfmadd does not
+ * (Inf*0 with a NaN addend): only an extra decline, and an exponent-255 input declines first. Same as spu_helpers.h
+ * spu__xfma_rz; 80 M random and edge lanes: the same bits as vfmadd, never a flag vfmadd raises missing. */
+static inline F4 NJ_FMA(F4 a, F4 b, F4 c) {
+    const __m128d lo = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(a), _mm_cvtps_pd(b)), _mm_cvtps_pd(c));
+    const __m128d hi = _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(a, a)), _mm_cvtps_pd(_mm_movehl_ps(b, b))),
+                                  _mm_cvtps_pd(_mm_movehl_ps(c, c)));
+    return _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi));
+}
+#endif
+static inline F4 NJ_NEG(F4 a) { return _mm_xor_ps(a, _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u))); }
+static inline F4 FMA_(F4 a, F4 b, F4 c) { return NJ_FMA(a, b, c); }            /* a*b + c, one rounding */
+static inline F4 FMS_(F4 a, F4 b, F4 c) { return NJ_FMA(a, b, NJ_NEG(c)); }    /* a*b - c, one rounding */
+static inline F4 FNMA_(F4 a, F4 b, F4 c) { return NJ_FMA(NJ_NEG(a), b, c); }   /* -(a*b) + c, one rounding */
 static inline F4 FGT(F4 a, F4 b) { return _mm_cmpgt_ps(a, b); }
 static inline F4 FSEL(F4 a, F4 b, F4 m) { return _mm_blendv_ps(a, b, m); }  /* selb: m ? b : a */
 static inline F4 FABS(F4 a) { return _mm_andnot_ps(_mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u)), a); }
@@ -277,11 +304,15 @@ typedef struct {
     uint32_t nbatch;
     cull_batch batch[CULL_BATCHES];
     uint8_t hdr0[16];             /* the batch header's fixed words */
+    /* what cull_publish did (PS3_LOD_LOG, job210.c): batches dropped at cursor 1, lists refused at cursor 2,
+     * the lowest and highest address taken from each cursor */
+    uint32_t drop_hdr, drop_list, h_lo, h_hi, l_lo, l_hi;
 } cull_out;
 
 static void cull_out_reset(cull_out* o)
 {
     o->n = 0; o->total = 0; o->nbatch = 0;
+    o->drop_hdr = o->drop_list = 0; o->h_lo = o->l_lo = 0xFFFFFFFFu; o->h_hi = o->l_hi = 0;
 }
 
 /* the sort into batch b: stable within a bucket; the header's ends are the inclusive prefix sums after the scatter */
@@ -344,10 +375,18 @@ static void cull_publish(wws_njob* nj, cull_out* o, const cull_cursors* c)
     for (uint32_t k = 0; k < o->nbatch; k++) {
         cull_batch* b = &o->batch[k];
         const uint32_t hea = nj->atomic_add(nj, c->cur1, 512);
-        if (hea == 0 || hea + 512 > c->lim1) continue;                  /* dropped, as the job drops it */
+        if (hea == 0 || hea + 512 > c->lim1) { o->drop_hdr++; wws_cull_room_note(0, 0); continue; }   /* dropped, as the job drops it */
+        wws_cull_room_note(0, c->lim1 - (hea + 512));
+        if (hea < o->h_lo) o->h_lo = hea;
+        if (hea + 512 > o->h_hi) o->h_hi = hea + 512;
         uint32_t lea = nj->atomic_add(nj, c->cur2, b->add);
         if (lea + b->add > c->lim2) lea = 0;
-        if (!lea) memset(b->hdr + 0x10, 0, 496);
+        if (!lea) { memset(b->hdr + 0x10, 0, 496); o->drop_list++; wws_cull_room_note(1, 0); }
+        else {
+            wws_cull_room_note(1, c->lim2 - (lea + b->add));
+            if (lea < o->l_lo) o->l_lo = lea;
+            if (lea + b->add > o->l_hi) o->l_hi = lea + b->add;
+        }
         P32(b->hdr + 8, lea);
         nj->put(nj, hea, b->hdr, 512, dc);
         if (lea) {

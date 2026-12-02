@@ -100,6 +100,9 @@ typedef struct rsx_be_render_state {
     u32 stencil_enable, stencil_two_sided;
     u32 s_func, s_func_mask, s_write_mask, s_fail, s_zfail, s_zpass;
     u32 bs_func, bs_fail, bs_zfail, bs_zpass;
+    /* (M3, 2026-11-29) NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE (0x0380 bit 0) on a backend with its own test
+     * (set_depth_bounds returned 1): the bounds themselves are per-draw dynamic state, not pipeline state */
+    u32 depth_bounds;
 } rsx_be_render_state;
 
 /* submit_and_wait reasons, for a backend that wants to log or count them. */
@@ -140,8 +143,15 @@ typedef struct rsx_hattr {
     unsigned long long mod_n;       /* texture-pack replacements read from disk   */
     unsigned long long mod_ns;
     unsigned long long tex_cached;  /* gauge: entries in the cache at the present */
+    /* (dips) the per-frame re-check of CACHED textures (sparse hash + the age-due full hash,
+     * rsx_draw_engine.c), timed only while the play log is on (g_rsx_hattr_on) */
+    unsigned long long rehash_n;    /* cached textures checked                    */
+    unsigned long long rehash_full; /* of those, full content hashes              */
+    unsigned long long rehash_bytes;/* bytes those full hashes read               */
+    unsigned long long rehash_ns;   /* time in the checks (sparse + full)         */
 } rsx_hattr;
 extern rsx_hattr g_rsx_hattr;
+extern int g_rsx_hattr_on;          /* set once by the play log when it opens     */
 
 /* (stutter) The session's texture uploads (new and changed textures: hash,
  * decode, upload), never cleared: the Vulkan backend's exit stats line shows
@@ -216,6 +226,7 @@ extern volatile long g_rsx_hudlog_key;
 
 /* ---- the backend interface ---------------------------------------------- */
 
+struct rsx_be_raw_attr;   /* (pcr) draw_raw's slots, defined after the backend table */
 typedef struct rsx_draw_backend {
     void* user;
 
@@ -407,12 +418,35 @@ typedef struct rsx_draw_backend {
      * drew: 3 when the frame was overlay alone (a menu, a comic, a movie:
      * black bars beside its 16:9 picture), 4 otherwise. */
     void (*set_hud)(void* user, int hud, u32 target_w);
+    /* Optional ([up] PS3RECOMP_UPSCALE_MODE, the Vulkan backend's
+     * vk_upscale.inc). Before a draw whose flag differs from the last one
+     * sent: 1 = the title's final composite (a fragment program listed in
+     * PS3_ASPECT_HUD_AFTER), 0 = any other draw. A short-tail draw repeats
+     * the previous draw's programs, so its flag is the one already sent. */
+    void (*set_composite)(void* user, int on);
+    /* Optional ([up] PS3RECOMP_UP_JITTER, vk_upscale.inc). The sub-pixel
+     * camera jitter of engine frame `frame` as a clip-space offset for a
+     * target of the guest screen's size (added to the viewport epilogue's
+     * x/y offset, so every vertex program carries it); 0,0 = none. A pure
+     * function of `frame`: called on the engine's thread, never queued. */
+    void (*get_jitter)(void* user, u32 frame, float out[2]);
+    /* Optional ([up] PS3_UP_CAMERA, vk_upscale.inc): once per frame, at its first
+     * scene draw, the camera for motion vectors: d[0..15] the view-projection
+     * (row-major, row-vector form, the title's GL clip space), d[16..19] the
+     * viewport epilogue's (x scale, y scale, z scale, z offset), d[20..21] its
+     * x/y offset without jitter, d[24..25] the jitter added (host NDC), d[26] 1 on a
+     * camera cut, d[27..30] near, far, tan half-angle x, y. In order
+     * with the draws (queued like set_composite). */
+    void (*set_camera)(void* user, const float d[32]);
     /* Optional. The draw's polygon offset (SET_POLY_OFFSET_FILL_ENABLE,
      * SET_POLYGON_OFFSET_SCALE_FACTOR / _BIAS), 0/0 when off: `constant` in
      * units of the guest depth format's resolution (2^-24 for D24), `slope`
      * times the primitive's depth slope. Encoder state, like set_stencil_ref:
      * called before every draw, never part of the pipeline key. */
     void (*set_depth_bias)(void* user, float constant, float slope);
+    /* (M3) Optional: the next draws' depth bounds (0..1); returns 0 when the backend has no depth-bounds test (the
+     * engine emulates it then). */
+    int (*set_depth_bounds)(void* user, float mn, float mx);
     /* Optional. 1: clamp the draw's depth to [0, 1] instead of clipping at
      * the near/far planes (NV4097_SET_ZMIN_MAX_CONTROL, see
      * eng_apply_depth_clip). Encoder state, called before every draw. */
@@ -441,7 +475,30 @@ typedef struct rsx_draw_backend {
      * backend's own fast path). */
     void (*draw_vbuf_ib_again)(void* user, rsx_topology topology, u32 vbuf,
                                u32 vertex_count, u32 stride, u32 ibuf, u32 index_count);
+    /* Optional (pcr, PS3_PC_RENDER bit 32): an indexed draw whose vertices are the guest's own elements, only
+     * byte-swapped and packed one array per layout slot (data, `bytes` long): the GPU's vertex fetch converts
+     * them (rsx_be_raw_attr). Must draw what draw() would with the float4 expansion of the same elements; a
+     * backend that cannot (no dynamic vertex input, a pipeline not built for it yet) expands them itself. */
+    void (*draw_raw)(void* user, rsx_topology topology, const struct rsx_be_raw_attr* attrs, u32 nattr,
+                     const void* data, u32 bytes, u32 vertex_count, const u32* indices, u32 index_count);
+    /* (pcr) the formats draw_raw takes without expanding: bit (type * 4 + size - 1) for type RSX_VTX_TYPE_*
+     * (1..7), size 1..4 as the array holds it; 0 = none (no dynamic vertex input) */
+    u32 (*raw_formats)(void* user);
+    /* Optional (m4, PS3_PC_GPUSKIN): the next draw_raw's skin data for a skinning-twin pipeline (one whose vertex
+     * program rsx_vp_apply_skin rewrote): palette rows (3 per matrix) and 4 rows per vertex of the draw (vertex
+     * v = rows 4v..4v+3: position, stream A, stream B, bones). Host-order float4 rows, copied at the call. */
+    void (*set_skin)(void* user, const float* pal, u32 pal_rows, const float* vtx, u32 vtx_rows);
+    /* Optional (small spoons 2, PS3_PC_NP_SKIN): draw_raw with the indexes in a vbuf_create'd buffer (index_count
+     * u32) instead of host memory: the native executor's skinned meshes keep their remapped indexes on the GPU. */
+    void (*draw_raw_ib)(void* user, rsx_topology topology, const struct rsx_be_raw_attr* attrs, u32 nattr,
+                        const void* data, u32 bytes, u32 vertex_count, u32 ib, u32 index_count);
 } rsx_draw_backend;
+
+/* (pcr) one layout slot of a draw_raw: `type` RSX_VTX_TYPE_* (1 snorm16, 2 float32, 3 half, 4 unorm8, 5 sint16,
+ * 7 uint8), `size` the components the array holds per vertex (a 3-component 8/16-bit attribute is held as 4,
+ * its w the RSX's default 1), `stride` its bytes per vertex (0: one value for every vertex -- a disabled
+ * attribute's default, float32 x4), `offset` its array's start in the data. Elements in host byte order. */
+typedef struct rsx_be_raw_attr { u8 slot, type, size, pad; u32 stride, offset; } rsx_be_raw_attr;
 
 /* The light pass's constants, as the backend's shader reads them. */
 /* (rsx5) 128 before: the city's light list reached 92 (limits audit) --
@@ -464,6 +521,10 @@ typedef struct {
 
 /* Register the backend the engine drives. Passing NULL unregisters it. */
 void rsx_draw_engine_set_backend(const rsx_draw_backend* backend);
+/* (M3) the current draw's NV4097 depth bounds (0..1), for a backend with its own depth-bounds test; and whether the
+ * backend has one (it sets this when it makes its device) */
+void rsx_draw_engine_depth_bounds(float out[2]);
+extern int g_rsx_dbounds_native;
 
 /* Is the engine the path this run takes? True when PS3RECOMP_RSX_ENGINE names
  * "dispatch" (or the backend asked for it by default) and a backend has been
@@ -473,6 +534,8 @@ int  rsx_draw_engine_enabled(void);
 /* Called by a backend that wants the engine to be the default path with no
  * environment set. PS3RECOMP_RSX_ENGINE=vtable still turns it off. */
 void rsx_draw_engine_set_default(int on);
+/* [live] which [up] backend hooks have work now (between frames): the split, a temporal upscaler */
+void rsx_draw_engine_set_up(int composite, int temporal);
 
 /* A runner with its own RSX IO map supplies its address resolver before init.
  * NULL restores the toolkit's cellGcm mapping. */
@@ -502,6 +565,8 @@ void rsx_draw_engine_burst(u32 method, int incr, const u32* be_words, u32 count)
 
 /* cellGcmSetDisplayBuffer, so the flip can resolve a buffer id to a surface
  * the engine has actually rendered rather than to whatever is bound. */
+/* (glitch064) cellGcmSys, at the take of a pending flip: the display buffer the next present shows */
+void rsx_draw_engine_flip_taken(u32 buffer_id);
 void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
                                         u32 pitch, u32 width, u32 height);
 

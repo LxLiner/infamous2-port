@@ -10,13 +10,13 @@
     "check": { "file": "PS3_GAME/PARAM.SFO" }
   },
   "prepare": {
-    "program": ["Setup.exe"],
+    "program": ["Setup.exe", "setup.sh"],
     "args": ["--prepare", "--disc", "{game}"],
-    "label": "Building the game from your copy: about 15 minutes, with about 48 MB of the port's tools downloaded from GitHub and the game's update and the PS3 firmware files from Sony's servers. Nothing is installed",
+    "label": "Building the game from your copy: about 15 minutes, with about 110 MB of the port's tools downloaded from GitHub and the game's update and the PS3 firmware files from Sony's servers. Nothing is installed",
     "timeout": 10800
   },
   "start": {
-    "program": ["Setup.exe"],
+    "program": ["Setup.exe", "setup.sh"],
     "args": ["--play"]
   },
   "config": [
@@ -268,6 +268,15 @@
         { "label": "As on PS3", "set": { "PS3RECOMP_FX_RES": "1" } }
       ],
       "defaults": { "PS3RECOMP_FX_RES": "full" }
+    },
+    {
+      "id": "dof_res", "label": "Depth of field resolution", "group": "Lighting and effects",
+      "help": "The background blur. The PS3 made it from small pictures, blocky at high resolutions; Render res makes them at the picture's size, with the same amount of blur.",
+      "choices": [
+        { "label": "Render res", "set": { "PS3RECOMP_DOF_RES": "1" } },
+        { "label": "As on PS3", "set": { "PS3RECOMP_DOF_RES": "0" } }
+      ],
+      "defaults": { "PS3RECOMP_DOF_RES": "0" }
     },
     {
       "id": "button_icons", "label": "Button icons", "group": "Controls",

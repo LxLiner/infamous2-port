@@ -368,6 +368,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
         { extern void rsx_snap_event(int which, u32 offset); rsx_snap_event(0, s_sem_off); }
+        { extern void ps3_label_written(uint32_t off); ps3_label_written(s_sem_off & 0x00FFFFFFu); }   /* (C6) PS3_LABEL_WAKE */
         /* RSX_LABELSTAT=1: label writes per ~5 s with the last one, so an SPU
          * job spinning on a label (Edge's output ring) can be checked against
          * what the RSX side is still producing. */
@@ -391,6 +392,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
       if (method == 0x1D74) {
         extern void vm_write32(uint32_t a, uint32_t v);
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
+        { extern void ps3_label_written(uint32_t off); ps3_label_written(s_sem_off & 0x00FFFFFFu); }   /* (C6) */
         return 0;
       } }
     if ((method >= 0x200 && method <= 0x23C) ||

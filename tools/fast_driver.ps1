@@ -21,6 +21,7 @@
 #   waitimg <ref> <x,y,w,h> <maxdiff> [timeout_s]  until the window region looks like work\fast_refs\<ref>.png (game imagery: never committed)
 #                                                 (mean |diff| of 32x18 thumbnails, 0-255); state from the screen
 #   spamimg <mask> <every_s> <ref> <x,y,w,h> <maxdiff> [timeout_s]   press until the screen matches
+#   clip  <name> <frames> [every_ms]              game-side shots in a row -> clip_<name>_NN.png (frozen / motion checks)
 #   close                                         end the run: WM_CLOSE (the game exits, ftrace atexit dump), then stop.flag
 #   say   <text>                                  speak it (and print it)
 #   threads <name> <seconds>                      per-thread CPU % over the next <seconds> -> threads_<name>.tsv
@@ -235,6 +236,25 @@ foreach ($raw in $stepsTxt) {
         "shot" {
             try { & (Join-Path $PSScriptRoot "window_shot.ps1") -ProcessId $GamePid -Out (Join-Path $Rec "shot_$rest.png") -ReqFile (Join-Path $Rec "shot.req") | Out-Null; Note "shot" $rest }
             catch { Note "shot" "failed $rest : $_" }
+        }
+        "clip" {   # clip <name> <frames> [every_ms]: half-size game-side frames -> clip_<name>_NN.png (eyes.py clips: frozen / no motion)
+            $a = $rest -split '\s+'; $nf = if ($a.Count -gt 1) { [int]$a[1] } else { 20 }; $ev = if ($a.Count -gt 2) { [int]$a[2] } else { 100 }
+            $c0 = Get-Date; $got = 0; $req = Join-Path $Rec "shot.req"; $pre = Join-Path $Rec ("clip_{0}" -f $a[0])
+            if (Test-Path "$req.ready") {
+                # one request, the game makes every frame itself (rsx_vulkan_backend.c vk_shot_poll: "clip <n> <every_ms> <prefix>")
+                $dlc = (Get-Date).AddMilliseconds(5000 + $nf * ($ev + 150))
+                while ((Test-Path $req) -and (Get-Date) -lt $dlc -and (Alive)) { Start-Sleep -Milliseconds 20 }   # a shot request still pending
+                [System.IO.File]::WriteAllText("$req.tmp", "clip $nf $ev $pre"); Move-Item -Force "$req.tmp" $req
+                $last = "{0}_{1:D2}.png" -f $pre, ($nf - 1)
+                while (-not (Test-Path $last) -and (Get-Date) -lt $dlc -and (Alive)) { Start-Sleep -Milliseconds 50 }
+                $got = @(Get-ChildItem $Rec -Filter ("clip_{0}_*.png" -f $a[0]) -ErrorAction SilentlyContinue).Count
+            } else {
+                for ($ci = 0; $ci -lt $nf -and (Alive); $ci++) {
+                    $due = $c0.AddMilliseconds($ci * $ev); $w = ($due - (Get-Date)).TotalMilliseconds; if ($w -gt 0) { Start-Sleep -Milliseconds ([int]$w) }
+                    try { & (Join-Path $PSScriptRoot "window_shot.ps1") -ProcessId $GamePid -Out ("{0}_{1:D2}.png" -f $pre, $ci) | Out-Null; $got++ } catch {}
+                }
+            }
+            Note "clip" ("{0} {1} frames in {2:N1} s" -f $a[0], $got, ((Get-Date) - $c0).TotalSeconds)
         }
         "waitimg" {
             $a = $rest -split '\s+'; $r = Region $a[1]; $mx = [double]$a[2]; $to = if ($a.Count -gt 3) { [double]$a[3] } else { 120 }

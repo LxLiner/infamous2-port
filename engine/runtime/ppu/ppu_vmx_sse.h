@@ -53,6 +53,67 @@ VMXS_INL __m128i vmxs_nan2(__m128i r, __m128i a, __m128i b) {
 }
 VMXS_INL __m128i vmxs_f2i(__m128 f) { return _mm_castps_si128(f); }
 VMXS_INL __m128 vmxs_i2f(__m128i i) { return _mm_castsi128_ps(i); }
+/* (cpu-compat, 2026-11-30) The fused multiply-adds. With FMA3 (the default x86-64-v3 module) the
+ * instructions; without (the x86-64-v2 module, tools/build_module.py --isa v2) fmaf per lane: the
+ * same single rounding, so the same bits, only slower. a*b + c and a*b - c. */
+#if defined(__FMA__)
+#  define vmxs_fmadd(a, b, c) _mm_fmadd_ps(a, b, c)
+#  define vmxs_fmsub(a, b, c) _mm_fmsub_ps(a, b, c)
+#else
+VMXS_INL __m128 vmxs_fma4(__m128 a, __m128 b, __m128 c) {
+    float x[4], y[4], z[4];
+    _mm_storeu_ps(x, a); _mm_storeu_ps(y, b); _mm_storeu_ps(z, c);
+    for (int i = 0; i < 4; i++) x[i] = __builtin_fmaf(x[i], y[i], z[i]);
+    return _mm_loadu_ps(x);
+}
+/* a*b - c = fma(a, b, -c); -c by its sign bit (exact for every value, FTZ or not) */
+#  define vmxs_fmadd(a, b, c) vmxs_fma4(a, b, c)
+#  define vmxs_fmsub(a, b, c) vmxs_fma4(a, b, _mm_xor_ps(c, _mm_set1_ps(-0.0f)))
+#endif
+/* The AVX compare predicates (_mm_cmp_ps) and AVX2's per-lane shifts, for the x86-64-v2 module. With AVX /
+ * AVX2 the instructions; without, the SSE compare with the same result bits (an SSE compare is the
+ * signalling form of the quiet predicate: the same mask, only the invalid flag differs, and every
+ * exception is masked) and the shift lane by lane with AVX2's rule for a count past 31 (0, or the sign
+ * for the arithmetic one). pred is a constant: the switch folds away. */
+#if defined(__AVX__)
+#  define vmxs_cmp_ps(a, b, pred) _mm_cmp_ps(a, b, pred)
+#else
+VMXS_INL __m128 vmxs_cmp_ps(__m128 a, __m128 b, const int pred) {
+    switch (pred) {
+    case _CMP_EQ_OQ:   return _mm_cmpeq_ps(a, b);
+    case _CMP_LT_OQ:   return _mm_cmplt_ps(a, b);
+    case _CMP_LE_OQ:   return _mm_cmple_ps(a, b);
+    case _CMP_UNORD_Q: return _mm_cmpunord_ps(a, b);
+    case _CMP_NEQ_UQ:  return _mm_cmpneq_ps(a, b);
+    case _CMP_NLT_UQ:  return _mm_cmpnlt_ps(a, b);
+    case _CMP_NLE_UQ:  return _mm_cmpnle_ps(a, b);
+    case _CMP_ORD_Q:   return _mm_cmpord_ps(a, b);
+    case _CMP_NGE_UQ:  return _mm_cmpnge_ps(a, b);
+    case _CMP_NGT_UQ:  return _mm_cmpngt_ps(a, b);
+    case _CMP_GE_OQ:   return _mm_cmpge_ps(a, b);
+    case _CMP_GT_OQ:   return _mm_cmpgt_ps(a, b);
+    default:           __builtin_trap();
+    }
+}
+#endif
+#if defined(__AVX2__)
+#  define vmxs_sllv(x, n) _mm_sllv_epi32(x, n)
+#  define vmxs_srlv(x, n) _mm_srlv_epi32(x, n)
+#  define vmxs_srav(x, n) _mm_srav_epi32(x, n)
+#else
+VMXS_INL __m128i vmxs_shv(__m128i x, __m128i n, int kind) {
+    uint32_t v[4], c[4];
+    _mm_storeu_si128((__m128i*)v, x); _mm_storeu_si128((__m128i*)c, n);
+    for (int i = 0; i < 4; i++)
+        v[i] = kind == 0 ? (c[i] > 31u ? 0u : v[i] << c[i])
+             : kind == 1 ? (c[i] > 31u ? 0u : v[i] >> c[i])
+                         : (uint32_t)((int32_t)v[i] >> (c[i] > 31u ? 31u : c[i]));
+    return _mm_loadu_si128((const __m128i*)v);
+}
+#  define vmxs_sllv(x, n) vmxs_shv(x, n, 0)
+#  define vmxs_srlv(x, n) vmxs_shv(x, n, 1)
+#  define vmxs_srav(x, n) vmxs_shv(x, n, 2)
+#endif
 
 /* VMX_FBIN with flush_in = 1: vaddfp / vsubfp */
 VMXS_INL void vmx_vaddfp_sse(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
@@ -72,7 +133,7 @@ VMXS_INL void vmx_vmaddfp_sse(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
     const __m128i nj = vmxs_nj(vscr);
     const __m128 x = vmxs_i2f(vmxs_flush(vmxs_ld(a_), nj)), y = vmxs_i2f(vmxs_flush(vmxs_ld(b_), nj)),
                  z = vmxs_i2f(vmxs_flush(vmxs_ld(c_), nj));
-    vmxs_st(d_, vmxs_flush(vmxs_fix(vmxs_f2i(_mm_fmadd_ps(x, z, y))), nj));
+    vmxs_st(d_, vmxs_flush(vmxs_fix(vmxs_f2i(vmxs_fmadd(x, z, y))), nj));
 }
 /* vnmsubfp: flush(fix(-fmaf(a, c, -b))): the fused a*c - b, then its sign flipped
  * (not fnmadd: -(+0) is -0 where -a*c + b would give +0) */
@@ -80,7 +141,7 @@ VMXS_INL void vmx_vnmsubfp_sse(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
     const __m128i nj = vmxs_nj(vscr);
     const __m128 x = vmxs_i2f(vmxs_flush(vmxs_ld(a_), nj)), y = vmxs_i2f(vmxs_flush(vmxs_ld(b_), nj)),
                  z = vmxs_i2f(vmxs_flush(vmxs_ld(c_), nj));
-    const __m128i m = _mm_xor_si128(vmxs_f2i(_mm_fmsub_ps(x, z, y)), _mm_set1_epi32((int)0x80000000u));
+    const __m128i m = _mm_xor_si128(vmxs_f2i(vmxs_fmsub(x, z, y)), _mm_set1_epi32((int)0x80000000u));
     vmxs_st(d_, vmxs_flush(vmxs_fix(m), nj));
 }
 
@@ -106,16 +167,16 @@ VMXS_INL void vmx_vmaxfp_sse(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
     const __m128i nj = vmxs_nj(vscr), x = vmxs_ld(a_), y = vmxs_ld(b_);
     const __m128 xf = vmxs_i2f(x), yf = vmxs_i2f(y);
     __m128i z = _mm_and_si128(x, y);
-    z = _mm_blendv_epi8(z, y, vmxs_f2i(_mm_cmp_ps(yf, xf, _CMP_GT_OQ)));
-    z = _mm_blendv_epi8(z, x, vmxs_f2i(_mm_cmp_ps(xf, yf, _CMP_GT_OQ)));
+    z = _mm_blendv_epi8(z, y, vmxs_f2i(vmxs_cmp_ps(yf, xf, _CMP_GT_OQ)));
+    z = _mm_blendv_epi8(z, x, vmxs_f2i(vmxs_cmp_ps(xf, yf, _CMP_GT_OQ)));
     vmxs_st(d_, vmxs_flush(vmxs_nan2(z, x, y), nj));
 }
 VMXS_INL void vmx_vminfp_sse(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
     const __m128i nj = vmxs_nj(vscr), x = vmxs_ld(a_), y = vmxs_ld(b_);
     const __m128 xf = vmxs_i2f(x), yf = vmxs_i2f(y);
     __m128i z = _mm_or_si128(x, y);
-    z = _mm_blendv_epi8(z, y, vmxs_f2i(_mm_cmp_ps(yf, xf, _CMP_LT_OQ)));
-    z = _mm_blendv_epi8(z, x, vmxs_f2i(_mm_cmp_ps(xf, yf, _CMP_LT_OQ)));
+    z = _mm_blendv_epi8(z, y, vmxs_f2i(vmxs_cmp_ps(yf, xf, _CMP_LT_OQ)));
+    z = _mm_blendv_epi8(z, x, vmxs_f2i(vmxs_cmp_ps(xf, yf, _CMP_LT_OQ)));
     vmxs_st(d_, vmxs_flush(vmxs_nan2(z, x, y), nj));
 }
 /* VMX_CMPF: operands flushed, an ordered compare (a NaN lane is false), lanes all-ones
@@ -123,7 +184,7 @@ VMXS_INL void vmx_vminfp_sse(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
 #define VMXS_CMPF(name, pred) \
 VMXS_INL uint32_t name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
     const __m128i nj = vmxs_nj(vscr); \
-    const __m128 c = _mm_cmp_ps(vmxs_i2f(vmxs_flush(vmxs_ld(a_), nj)), vmxs_i2f(vmxs_flush(vmxs_ld(b_), nj)), pred); \
+    const __m128 c = vmxs_cmp_ps(vmxs_i2f(vmxs_flush(vmxs_ld(a_), nj)), vmxs_i2f(vmxs_flush(vmxs_ld(b_), nj)), pred); \
     _mm_storeu_si128((__m128i*)d_, vmxs_f2i(c));   /* all-ones / zero lanes: no swap needed */ \
     const int m = _mm_movemask_ps(c); \
     return (uint32_t)((m == 15) << 3 | (m == 0) << 1); }
@@ -187,7 +248,7 @@ VMXS_INL uint32_t vmx_vcmpequw_sse(VMX_D, VMX_A, VMX_B) {
 }
 /* vslw: each word shifted left by the low 5 bits of B's word */
 VMXS_INL void vmx_vslw_sse(VMX_D, VMX_A, VMX_B) {
-    vmxs_st(d_, _mm_sllv_epi32(vmxs_ld(a_), _mm_and_si128(vmxs_ld(b_), _mm_set1_epi32(31))));
+    vmxs_st(d_, vmxs_sllv(vmxs_ld(a_), _mm_and_si128(vmxs_ld(b_), _mm_set1_epi32(31))));
 }
 
 /* vxor / vor / vand / vandc / vsel on the whole register at once */
@@ -246,7 +307,7 @@ VMXS_INL void vmx_vsubfp_fast(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
 }
 VMXS_INL void vmx_vmaddfp_fast(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
     const __m128i x = vmxs_ld(a_), y = vmxs_ld(b_), c = vmxs_ld(c_);
-    const __m128i z = vmxs_f2i(_mm_fmadd_ps(vmxs_i2f(x), vmxs_i2f(c), vmxs_i2f(y))), z1 = vmxs_dm1(z);
+    const __m128i z = vmxs_f2i(vmxs_fmadd(vmxs_i2f(x), vmxs_i2f(c), vmxs_i2f(y))), z1 = vmxs_dm1(z);
     const __m128i m = _mm_min_epu32(_mm_min_epu32(vmxs_dm1(x), vmxs_dm1(y)), _mm_min_epu32(vmxs_dm1(c), z1));
     if (__builtin_expect(vmxs_special(m, z1), 0)) { vmx_vmaddfp_sse(d_, a_, b_, c_, vscr); return; }
     vmxs_st(d_, z);
@@ -254,7 +315,7 @@ VMXS_INL void vmx_vmaddfp_fast(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
 /* -(a*c - b): flipping the sign of a non-NaN, non-denormal value keeps it so */
 VMXS_INL void vmx_vnmsubfp_fast(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
     const __m128i x = vmxs_ld(a_), y = vmxs_ld(b_), c = vmxs_ld(c_);
-    const __m128i z = vmxs_f2i(_mm_fmsub_ps(vmxs_i2f(x), vmxs_i2f(c), vmxs_i2f(y))), z1 = vmxs_dm1(z);
+    const __m128i z = vmxs_f2i(vmxs_fmsub(vmxs_i2f(x), vmxs_i2f(c), vmxs_i2f(y))), z1 = vmxs_dm1(z);
     const __m128i m = _mm_min_epu32(_mm_min_epu32(vmxs_dm1(x), vmxs_dm1(y)), _mm_min_epu32(vmxs_dm1(c), z1));
     if (__builtin_expect(vmxs_special(m, z1), 0)) { vmx_vnmsubfp_sse(d_, a_, b_, c_, vscr); return; }
     vmxs_st(d_, _mm_xor_si128(z, _mm_set1_epi32((int)0x80000000u)));
@@ -266,9 +327,9 @@ VMXS_INL void vmx_vmaxfp_fast(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
     const __m128i x = vmxs_ld(a_), y = vmxs_ld(b_);
     const __m128 xf = vmxs_i2f(x), yf = vmxs_i2f(y);
     __m128i z = _mm_and_si128(x, y);
-    z = _mm_blendv_epi8(z, y, vmxs_f2i(_mm_cmp_ps(yf, xf, _CMP_GT_OQ)));
-    z = _mm_blendv_epi8(z, x, vmxs_f2i(_mm_cmp_ps(xf, yf, _CMP_GT_OQ)));
-    const __m128i n = vmxs_f2i(_mm_cmp_ps(xf, yf, _CMP_UNORD_Q)), z1 = vmxs_dm1(z);
+    z = _mm_blendv_epi8(z, y, vmxs_f2i(vmxs_cmp_ps(yf, xf, _CMP_GT_OQ)));
+    z = _mm_blendv_epi8(z, x, vmxs_f2i(vmxs_cmp_ps(xf, yf, _CMP_GT_OQ)));
+    const __m128i n = vmxs_f2i(vmxs_cmp_ps(xf, yf, _CMP_UNORD_Q)), z1 = vmxs_dm1(z);
     const __m128i s = _mm_or_si128(n, _mm_cmpeq_epi32(_mm_min_epu32(z1, _mm_set1_epi32(0x007FFFFE)), z1));
     if (__builtin_expect(!_mm_testz_si128(s, s), 0)) { vmx_vmaxfp_sse(d_, a_, b_, vscr); return; }
     vmxs_st(d_, z);
@@ -277,9 +338,9 @@ VMXS_INL void vmx_vminfp_fast(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
     const __m128i x = vmxs_ld(a_), y = vmxs_ld(b_);
     const __m128 xf = vmxs_i2f(x), yf = vmxs_i2f(y);
     __m128i z = _mm_or_si128(x, y);
-    z = _mm_blendv_epi8(z, y, vmxs_f2i(_mm_cmp_ps(yf, xf, _CMP_LT_OQ)));
-    z = _mm_blendv_epi8(z, x, vmxs_f2i(_mm_cmp_ps(xf, yf, _CMP_LT_OQ)));
-    const __m128i n = vmxs_f2i(_mm_cmp_ps(xf, yf, _CMP_UNORD_Q)), z1 = vmxs_dm1(z);
+    z = _mm_blendv_epi8(z, y, vmxs_f2i(vmxs_cmp_ps(yf, xf, _CMP_LT_OQ)));
+    z = _mm_blendv_epi8(z, x, vmxs_f2i(vmxs_cmp_ps(xf, yf, _CMP_LT_OQ)));
+    const __m128i n = vmxs_f2i(vmxs_cmp_ps(xf, yf, _CMP_UNORD_Q)), z1 = vmxs_dm1(z);
     const __m128i s = _mm_or_si128(n, _mm_cmpeq_epi32(_mm_min_epu32(z1, _mm_set1_epi32(0x007FFFFE)), z1));
     if (__builtin_expect(!_mm_testz_si128(s, s), 0)) { vmx_vminfp_sse(d_, a_, b_, vscr); return; }
     vmxs_st(d_, z);
@@ -291,7 +352,7 @@ VMXS_INL uint32_t name(VMX_D, VMX_A, VMX_B, uint32_t vscr) { \
     const __m128i m = _mm_min_epu32(vmxs_dm1(x), vmxs_dm1(y)); \
     const __m128i s = _mm_cmpeq_epi32(_mm_min_epu32(m, _mm_set1_epi32(0x007FFFFE)), m); \
     if (__builtin_expect(!_mm_testz_si128(s, s), 0)) return sse(d_, a_, b_, vscr); \
-    const __m128 c = _mm_cmp_ps(vmxs_i2f(x), vmxs_i2f(y), pred); \
+    const __m128 c = vmxs_cmp_ps(vmxs_i2f(x), vmxs_i2f(y), pred); \
     _mm_storeu_si128((__m128i*)d_, vmxs_f2i(c)); \
     const int k = _mm_movemask_ps(c); \
     return (uint32_t)((k == 15) << 3 | (k == 0) << 1); }
@@ -336,12 +397,12 @@ VMXS_INL __m128 vmxs_abs(__m128i v) { return _mm_and_ps(vmxs_i2f(v), vmxs_i2f(_m
 /* nonzero bits in the lanes of v that are a denormal (|v| < 2^-126 and not zero; NaN: no) */
 VMXS_INL __m128i vmxs_den(__m128i v) {
     const __m128 av = vmxs_abs(v);
-    return _mm_and_si128(vmxs_f2i(_mm_cmp_ps(av, vmxs_i2f(_mm_set1_epi32(0x00800000)), _CMP_LT_OQ)), vmxs_f2i(av));
+    return _mm_and_si128(vmxs_f2i(vmxs_cmp_ps(av, vmxs_i2f(_mm_set1_epi32(0x00800000)), _CMP_LT_OQ)), vmxs_f2i(av));
 }
 /* nonzero if a result lane of z is a denormal or a NaN, or an operand named in k a denormal */
 VMXS_INL int vmxs_special_k(__m128i z, __m128i x, __m128i y, __m128i c, unsigned k) {
     const __m128 az = vmxs_abs(z);
-    const __m128i lo = vmxs_f2i(_mm_cmp_ps(az, vmxs_i2f(_mm_set1_epi32(0x00800000)), _CMP_NGE_UQ));
+    const __m128i lo = vmxs_f2i(vmxs_cmp_ps(az, vmxs_i2f(_mm_set1_epi32(0x00800000)), _CMP_NGE_UQ));
     if (!(k & 7)) return !_mm_testz_si128(lo, vmxs_f2i(az));
     __m128i s = _mm_and_si128(lo, vmxs_f2i(az));
     if (k & 1) s = _mm_or_si128(s, vmxs_den(x));
@@ -382,7 +443,7 @@ VMXS_INL void vmx_vsubfp_k(VMX_D, VMX_A, VMX_B, const uint32_t* vscr, unsigned k
 VMXS_INL void vmx_vmaddfp_k(VMX_D, VMX_A, VMX_B, VMX_C, const uint32_t* vscr, unsigned k) {
     const __m128i x = vmxs_ld(a_), y = vmxs_ld(b_), c = vmxs_ld(c_);
     VMXS_CLEAN_CHECK("vmaddfp", x, y, c, 7u, k, vscr, vmx_vmaddfp_sse(d_, a_, b_, c_, *vscr); return);
-    const __m128i z = vmxs_f2i(_mm_fmadd_ps(vmxs_i2f(x), vmxs_i2f(c), vmxs_i2f(y)));
+    const __m128i z = vmxs_f2i(vmxs_fmadd(vmxs_i2f(x), vmxs_i2f(c), vmxs_i2f(y)));
     if (__builtin_expect(vmxs_special_k(z, x, y, c, k & 7u), 0)) { vmx_vmaddfp_sse(d_, a_, b_, c_, *vscr); return; }
     vmxs_st(d_, z);
 }
@@ -390,7 +451,7 @@ VMXS_INL void vmx_vmaddfp_k(VMX_D, VMX_A, VMX_B, VMX_C, const uint32_t* vscr, un
 VMXS_INL void vmx_vnmsubfp_k(VMX_D, VMX_A, VMX_B, VMX_C, const uint32_t* vscr, unsigned k) {
     const __m128i x = vmxs_ld(a_), y = vmxs_ld(b_), c = vmxs_ld(c_);
     VMXS_CLEAN_CHECK("vnmsubfp", x, y, c, 7u, k, vscr, vmx_vnmsubfp_sse(d_, a_, b_, c_, *vscr); return);
-    const __m128i z = vmxs_f2i(_mm_fmsub_ps(vmxs_i2f(x), vmxs_i2f(c), vmxs_i2f(y)));
+    const __m128i z = vmxs_f2i(vmxs_fmsub(vmxs_i2f(x), vmxs_i2f(c), vmxs_i2f(y)));
     if (__builtin_expect(vmxs_special_k(z, x, y, c, k & 7u), 0)) { vmx_vnmsubfp_sse(d_, a_, b_, c_, *vscr); return; }
     vmxs_st(d_, _mm_xor_si128(z, _mm_set1_epi32((int)0x80000000u)));
 }
@@ -419,9 +480,9 @@ VMXS_INL void vmx_vmaxfp_k(VMX_D, VMX_A, VMX_B, const uint32_t* vscr, unsigned k
     VMXS_CLEAN_CHECK("vmaxfp", x, y, y, 3u, k, vscr, vmx_vmaxfp_sse(d_, a_, b_, *vscr); return);
     const __m128 xf = vmxs_i2f(x), yf = vmxs_i2f(y);
     __m128i z = _mm_and_si128(x, y);
-    z = _mm_blendv_epi8(z, y, vmxs_f2i(_mm_cmp_ps(yf, xf, _CMP_GT_OQ)));
-    z = _mm_blendv_epi8(z, x, vmxs_f2i(_mm_cmp_ps(xf, yf, _CMP_GT_OQ)));
-    __m128i s = vmxs_f2i(_mm_cmp_ps(xf, yf, _CMP_UNORD_Q));
+    z = _mm_blendv_epi8(z, y, vmxs_f2i(vmxs_cmp_ps(yf, xf, _CMP_GT_OQ)));
+    z = _mm_blendv_epi8(z, x, vmxs_f2i(vmxs_cmp_ps(xf, yf, _CMP_GT_OQ)));
+    __m128i s = vmxs_f2i(vmxs_cmp_ps(xf, yf, _CMP_UNORD_Q));
     if (k & 3u) s = _mm_or_si128(s, vmxs_den(z));
     if (__builtin_expect(!_mm_testz_si128(s, s), 0)) { vmx_vmaxfp_sse(d_, a_, b_, *vscr); return; }
     vmxs_st(d_, z);
@@ -431,9 +492,9 @@ VMXS_INL void vmx_vminfp_k(VMX_D, VMX_A, VMX_B, const uint32_t* vscr, unsigned k
     VMXS_CLEAN_CHECK("vminfp", x, y, y, 3u, k, vscr, vmx_vminfp_sse(d_, a_, b_, *vscr); return);
     const __m128 xf = vmxs_i2f(x), yf = vmxs_i2f(y);
     __m128i z = _mm_or_si128(x, y);
-    z = _mm_blendv_epi8(z, y, vmxs_f2i(_mm_cmp_ps(yf, xf, _CMP_LT_OQ)));
-    z = _mm_blendv_epi8(z, x, vmxs_f2i(_mm_cmp_ps(xf, yf, _CMP_LT_OQ)));
-    __m128i s = vmxs_f2i(_mm_cmp_ps(xf, yf, _CMP_UNORD_Q));
+    z = _mm_blendv_epi8(z, y, vmxs_f2i(vmxs_cmp_ps(yf, xf, _CMP_LT_OQ)));
+    z = _mm_blendv_epi8(z, x, vmxs_f2i(vmxs_cmp_ps(xf, yf, _CMP_LT_OQ)));
+    __m128i s = vmxs_f2i(vmxs_cmp_ps(xf, yf, _CMP_UNORD_Q));
     if (k & 3u) s = _mm_or_si128(s, vmxs_den(z));
     if (__builtin_expect(!_mm_testz_si128(s, s), 0)) { vmx_vminfp_sse(d_, a_, b_, *vscr); return; }
     vmxs_st(d_, z);
@@ -446,7 +507,7 @@ VMXS_INL uint32_t name(VMX_D, VMX_A, VMX_B, const uint32_t* vscr, unsigned k) { 
     if (k & 3u) { const __m128i s = _mm_or_si128((k & 1u) ? vmxs_den(x) : _mm_setzero_si128(), \
                                                  (k & 2u) ? vmxs_den(y) : _mm_setzero_si128()); \
         if (__builtin_expect(!_mm_testz_si128(s, s), 0)) return sse(d_, a_, b_, *vscr); } \
-    const __m128 c = _mm_cmp_ps(vmxs_i2f(x), vmxs_i2f(y), pred); \
+    const __m128 c = vmxs_cmp_ps(vmxs_i2f(x), vmxs_i2f(y), pred); \
     _mm_storeu_si128((__m128i*)d_, vmxs_f2i(c)); \
     const int m = _mm_movemask_ps(c); \
     return (uint32_t)((m == 15) << 3 | (m == 0) << 1); }
@@ -475,14 +536,14 @@ VMXS_INL void vmx_vslb_sse(VMX_D, VMX_A, VMX_B) {
 }
 /* vsrw / vsraw / vrlw: each word by the low 5 bits of B's word */
 VMXS_INL void vmx_vsrw_sse(VMX_D, VMX_A, VMX_B) {
-    vmxs_st(d_, _mm_srlv_epi32(vmxs_ld(a_), _mm_and_si128(vmxs_ld(b_), _mm_set1_epi32(31))));
+    vmxs_st(d_, vmxs_srlv(vmxs_ld(a_), _mm_and_si128(vmxs_ld(b_), _mm_set1_epi32(31))));
 }
 VMXS_INL void vmx_vsraw_sse(VMX_D, VMX_A, VMX_B) {
-    vmxs_st(d_, _mm_srav_epi32(vmxs_ld(a_), _mm_and_si128(vmxs_ld(b_), _mm_set1_epi32(31))));
+    vmxs_st(d_, vmxs_srav(vmxs_ld(a_), _mm_and_si128(vmxs_ld(b_), _mm_set1_epi32(31))));
 }
 VMXS_INL void vmx_vrlw_sse(VMX_D, VMX_A, VMX_B) {   /* a count of 0: x | (x >> 32 = 0) */
     const __m128i x = vmxs_ld(a_), n = _mm_and_si128(vmxs_ld(b_), _mm_set1_epi32(31));
-    vmxs_st(d_, _mm_or_si128(_mm_sllv_epi32(x, n), _mm_srlv_epi32(x, _mm_sub_epi32(_mm_set1_epi32(32), n))));
+    vmxs_st(d_, _mm_or_si128(vmxs_sllv(x, n), vmxs_srlv(x, _mm_sub_epi32(_mm_set1_epi32(32), n))));
 }
 /* vcmpgtsw / vcmpgtuw: all-ones / zero words (no swap needed out), CR6 [all, 0, none, 0] */
 VMXS_INL uint32_t vmx_vcmpgtsw_sse(VMX_D, VMX_A, VMX_B) {
@@ -502,10 +563,10 @@ VMXS_INL uint32_t vmx_vcmpgtuw_sse(VMX_D, VMX_A, VMX_B) {
  * the exact form's float multiply; cvttps2dq gives 0x80000000 for NaN and out of range. */
 VMXS_INL void vmx_vctsxs_sse(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) {
     const __m128 f = _mm_mul_ps(vmxs_i2f(vmxs_ld(b_)), vmxs_i2f(_mm_set1_epi32((int)((127u + (uimm & 31u)) << 23))));
-    const __m128 hi = _mm_cmp_ps(f, _mm_set1_ps(2147483648.0f), _CMP_GE_OQ);
-    const __m128 lo = _mm_cmp_ps(f, _mm_set1_ps(-2147483648.0f), _CMP_LT_OQ);
+    const __m128 hi = vmxs_cmp_ps(f, _mm_set1_ps(2147483648.0f), _CMP_GE_OQ);
+    const __m128 lo = vmxs_cmp_ps(f, _mm_set1_ps(-2147483648.0f), _CMP_LT_OQ);
     __m128i r = _mm_blendv_epi8(_mm_cvttps_epi32(f), _mm_set1_epi32(0x7FFFFFFF), vmxs_f2i(hi));
-    r = _mm_andnot_si128(vmxs_f2i(_mm_cmp_ps(f, f, _CMP_UNORD_Q)), r);
+    r = _mm_andnot_si128(vmxs_f2i(vmxs_cmp_ps(f, f, _CMP_UNORD_Q)), r);
     if (_mm_movemask_ps(_mm_or_ps(hi, lo))) *vscr |= VMX_SAT;
     vmxs_st(d_, r);
 }
@@ -514,13 +575,13 @@ VMXS_INL void vmx_vctsxs_sse(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) {
 VMXS_INL void vmx_vctuxs_sse(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) {
     const __m128 f = _mm_mul_ps(vmxs_i2f(vmxs_ld(b_)), vmxs_i2f(_mm_set1_epi32((int)((127u + (uimm & 31u)) << 23))));
     const __m128 two31 = _mm_set1_ps(2147483648.0f);
-    const __m128 big = _mm_cmp_ps(f, two31, _CMP_GE_OQ);
-    const __m128 hi = _mm_cmp_ps(f, _mm_set1_ps(4294967296.0f), _CMP_GE_OQ);
-    const __m128 neg = _mm_cmp_ps(f, _mm_setzero_ps(), _CMP_LT_OQ);
+    const __m128 big = vmxs_cmp_ps(f, two31, _CMP_GE_OQ);
+    const __m128 hi = vmxs_cmp_ps(f, _mm_set1_ps(4294967296.0f), _CMP_GE_OQ);
+    const __m128 neg = vmxs_cmp_ps(f, _mm_setzero_ps(), _CMP_LT_OQ);
     const __m128i t = _mm_blendv_epi8(_mm_cvttps_epi32(f),
         _mm_xor_si128(_mm_cvttps_epi32(_mm_sub_ps(f, two31)), _mm_set1_epi32((int)0x80000000u)), vmxs_f2i(big));
     __m128i r = _mm_or_si128(t, vmxs_f2i(hi));   /* >= 2^32: all ones */
-    r = _mm_andnot_si128(_mm_or_si128(vmxs_f2i(neg), vmxs_f2i(_mm_cmp_ps(f, f, _CMP_UNORD_Q))), r);
+    r = _mm_andnot_si128(_mm_or_si128(vmxs_f2i(neg), vmxs_f2i(vmxs_cmp_ps(f, f, _CMP_UNORD_Q))), r);
     if (_mm_movemask_ps(_mm_or_ps(hi, neg))) *vscr |= VMX_SAT;
     vmxs_st(d_, r);
 }

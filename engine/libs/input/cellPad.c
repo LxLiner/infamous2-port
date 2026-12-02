@@ -15,6 +15,7 @@
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include <time.h>
 #include "cellPad.h"
+#include "../../include/ps3emu/ps3_liveab.h"   /* (ft1) PS3_LIVEAB: the in-run A/B (bench only) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +66,9 @@
   #else
     #include <dlfcn.h>                      /* SDL 2.24's virtual pad, looked up at run time */
     #include <pthread.h>                    /* the controller thread */
+    #if defined(__linux__)
+    #include <sys/prctl.h>                  /* (deck) its name */
+    #endif
   #endif
 #endif
 
@@ -119,10 +123,15 @@ static PadInputMap s_maps[2];
 volatile int g_pad_layout_note;   /* 1: START just moved from Enter to Esc in the player's file (a menu says so once, then sets 2) */
 static volatile int s_map_cur;
 static void pad_icons_register(void);
+uint16_t inf2_movie_skip_pad(uint16_t buttons);   /* libs/game/inf2_movie_skip.c */
 int cellPad_host_input_mode(void);
 static int s_map_state;   /* 0 not loaded, 1 loaded */
 static unsigned long long pad_now_ms(void);
 static unsigned long long pad_now_us(void);
+/* input_probe.inc (PS3_INPUT_PROBE, included after pad_now_us) */
+int  ilp_on(void);
+void ilp_host_event(unsigned long long t);
+static void ilp_pad_read(int changed);
 static void pad_ctl_settings_load(const PadInputMap* m);
 #if defined(_WIN32) && PAD_BACKEND_SDL2
 static void pad_host_thread_start(void);
@@ -433,6 +442,42 @@ static volatile char s_poll_lock;
 static int  pad_lock_try(void) { return !__atomic_test_and_set(&s_poll_lock, __ATOMIC_ACQUIRE); }
 static void pad_lock(void)     { while (!pad_lock_try()) sched_yield(); }
 static void pad_unlock(void)   { __atomic_clear(&s_poll_lock, __ATOMIC_RELEASE); }
+
+/* SDL's joystick device list: one lock for every SDL call that can touch it.
+ * sdl2-compat, the SDL2 of SteamOS 3.7+ (Arch, Fedora 42+, Homebrew too),
+ * keeps the device-index list in globals with no lock (sdl2_compat.c:
+ * "FIXME: put a mutex on the joystick and sensor lists"): SDL_NumJoysticks
+ * frees and rebuilds it, and so does its conversion of every joystick /
+ * gamepad ADDED or REMOVED event -- on the thread that pushes the event (its
+ * SDL3 event filter) and on the thread that takes it from the queue
+ * (SDL_PollEvent, SDL_PeepEvents). cellPadInit's
+ * SDL_InitSubSystem(GAMECONTROLLER) queued those events while the RSX
+ * thread drained the queue every 4 ms: both threads freed the same list (a
+ * double free glibc's per-thread tcache does not see) and the next small
+ * malloc aborted ("malloc(): unaligned tcache chunk detected" in
+ * pad_sdl_scan, 2026-11-18). Held here around cellPadInit / End's SDL work,
+ * each pass of the controller thread (its SDL_GameControllerUpdate runs SDL's
+ * device detection, which pushes those events; its scan calls
+ * SDL_NumJoysticks) and the in-call path of PS3_PAD_THREAD=0; outside cellPad
+ * the window's event pump (rsx_vulkan_backend.c, the RSX thread) drains
+ * SDL's queue under a try-lock: a pump that finds it held skips that pass
+ * (the next comes 4 ms later, the events stay queued). Its own lock, not the
+ * poll lock: a pad call of the title never waits for a controller pass,
+ * which can block as long as a driver takes (a Bluetooth open, 0.5-0.8 s).
+ * Order: the poll lock, then this one; the raw snapshot's lock is the
+ * innermost. Windows has the real SDL2 (its own lock): a no-op there. */
+#if !defined(_WIN32)
+static volatile char s_sdl_list_lock;
+static int  pad_sdl_list_try(void)    { return !__atomic_test_and_set(&s_sdl_list_lock, __ATOMIC_ACQUIRE); }
+static void pad_sdl_list_lock(void)   { while (!pad_sdl_list_try()) sched_yield(); }
+static void pad_sdl_list_unlock(void) { __atomic_clear(&s_sdl_list_lock, __ATOMIC_RELEASE); }
+#else
+static int  pad_sdl_list_try(void)    { return 1; }
+static void pad_sdl_list_lock(void)   { }
+static void pad_sdl_list_unlock(void) { }
+#endif
+int  cellPad_host_sdl_trylock(void) { return pad_sdl_list_try(); }
+void cellPad_host_sdl_unlock(void)  { pad_sdl_list_unlock(); }
 
 /* PS3_PAD_SLOW_LOG=1 (or a number of ms above 1): a line on stderr for every
  * pad call of the title, host poll or controller-thread pass that took longer
@@ -939,6 +984,7 @@ static void pad_sdl_service(void)
 {
     const unsigned long long slow = pad_slow_us();
     const unsigned long long t0 = slow ? pad_now_us() : 0;
+    pad_sdl_list_lock();          /* SDL's joystick list (sdl2-compat): the pump drains SDL's queue under it */
     pad_virtual_drive();          /* PS3_PAD_VIRTUAL: this pass's scripted inputs */
     SDL_GameControllerUpdate();   /* the pads' newest reports, read now (and SDL's device detection) */
     const unsigned long long t1 = slow ? pad_now_us() : 0;
@@ -974,6 +1020,17 @@ static void pad_sdl_service(void)
             SDL_GameControllerGetSensorData(gc, SDL_SENSOR_ACCEL, w->accel, 3) == 0)
             w->has_accel = 1;
     }
+    pad_sdl_list_unlock();
+    if (ilp_on()) {   /* (input064) the probe: a button, a trigger or a half-axis changed in this pass */
+        static uint32_t s_sig;
+        uint32_t sig = 0;
+        for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+            sig ^= raw[i].buttons * (2u * (unsigned)i + 1u);
+            for (int a = 0; a < SDL_CONTROLLER_AXIS_MAX; a++)
+                sig ^= (uint32_t)((raw[i].ax[a] > 16384) | (raw[i].ax[a] < -16384) << 1) << (21 + a * 2 % 11);
+        }
+        if (sig != s_sig) { s_sig = sig; ilp_host_event(pad_now_us()); }
+    }
     pad_raw_lock();
     memcpy(s_sdl_raw, raw, sizeof s_sdl_raw);
     pad_raw_unlock();
@@ -1007,14 +1064,21 @@ static void pad_sdl_thread_body(void)
 {
     long us = 1000;
     { const char* e = getenv("PS3_PAD_THREAD_US"); if (e && *e) us = atol(e); if (us < 250) us = 250; }
+    const long us_set = us;   /* (ft1) PS3_LIVEAB may change the period while the game runs */
 #ifdef _WIN32
     /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (Windows 10 1803+): a wait of 1 ms
      * is 1 ms whatever the system tick is; without it, Sleep(1). */
     HANDLE tm = CreateWaitableTimerExW(NULL, NULL, 0x00000002, TIMER_ALL_ACCESS);
 #endif
+#if defined(__linux__)
+    prctl(PR_SET_NAME, "ps3-pad", 0, 0, 0);   /* (deck) this thread's name, for profilers and work/bench's thread groups */
+#endif
+    pad_sdl_list_lock();
     pad_sdl_list_devices();
+    pad_sdl_list_unlock();
     while (!__atomic_load_n(&s_sdl_thr_stop, __ATOMIC_ACQUIRE)) {
         pad_sdl_service();   /* the first pass opens what is connected */
+        { const int lab = g_ps3_lab[PS3_LAB_PAD_US]; us = lab >= 250 ? lab : us_set; }   /* (ft1) PS3_LIVEAB */
 #ifdef _WIN32
         LARGE_INTEGER due;
         due.QuadPart = -(LONGLONG)us * 10;
@@ -1025,7 +1089,9 @@ static void pad_sdl_thread_body(void)
         nanosleep(&ts, NULL);
 #endif
     }
+    pad_sdl_list_lock();
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) pad_sdl_close(i, 0);
+    pad_sdl_list_unlock();
     pad_raw_lock();
     memset(s_sdl_raw, 0, sizeof s_sdl_raw);
     pad_raw_unlock();
@@ -1393,6 +1459,7 @@ static void pad_virtual_drive(void)
         if (v > 32767) v = 32767;
         if (s_virt_ev[i].axis) SDL_JoystickSetVirtualAxis(s_virt_js, s_virt_ev[i].id, (Sint16)v);
         else SDL_JoystickSetVirtualButton(s_virt_js, s_virt_ev[i].id, (Uint8)(s_virt_ev[i].value != 0));
+        ilp_host_event(pad_now_us());   /* (input064) the probe: the scripted press's own moment */
         printf("[cellPad] PS3_PAD_VIRTUAL t=%.2fs: %s %d = %d\n", now, s_virt_ev[i].axis ? "axis" : "button",
                s_virt_ev[i].id, s_virt_ev[i].value);
         fflush(stdout);
@@ -1426,8 +1493,12 @@ static void pad_init_backend(void)
 
 static void pad_shutdown_backend(void)
 {
-    if (s_sdl_thr_on) pad_sdl_thread_stop();   /* it closes its controllers */
-    else for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) pad_sdl_close(i, 0);
+    if (s_sdl_thr_on) pad_sdl_thread_stop();   /* it closes its controllers (joined without the list lock: it takes it) */
+    else {
+        pad_sdl_list_lock();
+        for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) pad_sdl_close(i, 0);
+        pad_sdl_list_unlock();
+    }
     memset(s_rumble, 0, sizeof s_rumble);
 }
 
@@ -1484,6 +1555,7 @@ static unsigned long long pad_now_us(void)
 #endif
 }
 static unsigned long long pad_now_ms(void) { return pad_now_us() / 1000ull; }
+#include "input_probe.inc"   /* PS3_INPUT_PROBE: press-to-photon stages (work/maps/input-latency.md) */
 
 /* Port-0 state from a button mask and stick positions (0-255, centre 128). */
 static void pad_apply(PadHostState* hs, u16 btns, int lx, int ly, int rx, int ry)
@@ -1606,6 +1678,20 @@ volatile uint32_t g_pad_host_keys[4];
  * up = D-pad up (Precision Mode); [mouse_buttons] rebinds them. */
 volatile int32_t  g_pad_mouse_dx, g_pad_mouse_dy, g_pad_mouse_wheel;
 volatile uint32_t g_pad_mouse_buttons;
+/* [map] the title's World Map ("Alternate Mouse & Keyboard Map Panning", the menu's Controls page): while the
+ * title holds the claim (cellPad_host_map_claim, renewed at least every 0.5 s) the mouse's motion and wheel are
+ * the map's (cellPad_host_map_take) instead of the right stick and the wheel's buttons; the mouse buttons stay.
+ * s_left_keys: the keys (WASD) moved the left stick in the latest keyboard poll (cellPad_host_left_keys). */
+static volatile unsigned long long s_map_claim_until_us;
+static int32_t s_map_dx, s_map_dy, s_map_wheel;   /* 1/16 px, 1/16 notch (+ = up, away); under s_map_lock */
+static volatile int s_map_lock;
+static volatile int s_left_keys, s_left_lx = 128, s_left_ly = 128;
+/* [map] while the title says its World Map is up (cellPad_host_map_up, renewed at least every 0.5 s), Shift
+ * is the map's "double speed" (cellPad_host_map_shift) and presses nothing in the game (by default it is Circle) */
+static volatile unsigned long long s_map_up_until_us;
+static volatile int s_map_shift;
+static void map_lock(void)   { while (__atomic_exchange_n(&s_map_lock, 1, __ATOMIC_ACQUIRE)) { } }
+static void map_unlock(void) { __atomic_store_n(&s_map_lock, 0, __ATOMIC_RELEASE); }
 static int pad_mouse_axis(float v, int dz)
 {
     if (v > -0.5f && v < 0.5f) return 128;
@@ -1838,6 +1924,35 @@ static void pad_mouse_script_feed(void)
         fflush(stdout);
     }
 }
+/* [map] the title's World Map (above s_map_claim_until_us) */
+void cellPad_host_map_claim(int on)
+{
+    s_map_claim_until_us = on ? pad_now_us() + 500000ull : 0ull;
+    if (!on) { map_lock(); s_map_dx = s_map_dy = s_map_wheel = 0; map_unlock(); }
+}
+/* the motion (px) and wheel (notches, + = up) since the last take; 0 when the map does not hold the mouse */
+int cellPad_host_map_take(float* dx, float* dy, float* wheel)
+{
+    map_lock();
+    const int32_t x = s_map_dx, y = s_map_dy, w = s_map_wheel;
+    s_map_dx = s_map_dy = s_map_wheel = 0;
+    map_unlock();
+    if (dx) *dx = (float)x / 16.0f;
+    if (dy) *dy = (float)y / 16.0f;
+    if (wheel) *wheel = (float)w / 16.0f;
+    return pad_now_us() < s_map_claim_until_us;
+}
+int cellPad_host_left_keys(void) { return s_left_keys; }
+/* the keys' left stick as -1..1 (y + = down); 0 when they do not move it */
+int cellPad_host_left_keys_dir(float* x, float* y)
+{
+    const int lx = s_left_lx, ly = s_left_ly;
+    if (x) *x = lx == 128 ? 0.0f : (float)(lx - 128) / (lx > 128 ? 127.0f : 128.0f);
+    if (y) *y = ly == 128 ? 0.0f : (float)(ly - 128) / (ly > 128 ? 127.0f : 128.0f);
+    return s_left_keys;
+}
+void cellPad_host_map_up(int on) { s_map_up_until_us = on ? pad_now_us() + 500000ull : 0ull; }
+int cellPad_host_map_shift(void) { return s_map_shift; }
 static void pad_poll_mouse(uint32_t* ctl, int* mrx, int* mry)
 {
     static float sx, sy; static unsigned long long last;
@@ -1850,6 +1965,18 @@ static void pad_poll_mouse(uint32_t* ctl, int* mrx, int* mry)
     if (!on) return;
     pad_mouse_script_feed();
     const unsigned long long now_us = pad_now_us(), now = now_us / 1000ull;
+    if (now_us < s_map_claim_until_us) {   /* [map] the World Map's: no stick, no wheel buttons */
+        const int32_t w = __atomic_exchange_n(&g_pad_mouse_wheel, 0, __ATOMIC_RELAXED);
+        const int32_t mx = __atomic_exchange_n(&g_pad_mouse_dx, 0, __ATOMIC_RELAXED);
+        const int32_t my = __atomic_exchange_n(&g_pad_mouse_dy, 0, __ATOMIC_RELAXED);
+        map_lock(); s_map_dx += mx; s_map_dy += my; s_map_wheel += w; map_unlock();
+        wheel_acc = 0; sx = sy = 0.0f; last = now_us;
+        const uint32_t mb = g_pad_mouse_buttons;
+        if (mb)
+            for (int c = 0; c < PIM_N_CONTROLS; c++)
+                if (map->mouse[c] & mb) *ctl |= 1u << c;
+        return;
+    }
     uint32_t b = g_pad_mouse_buttons;
     { const int32_t w = __atomic_exchange_n(&g_pad_mouse_wheel, 0, __ATOMIC_RELAXED);
       if ((w > 0 && wheel_acc < 0) || (w < 0 && wheel_acc > 0)) wheel_acc = 0;   /* turned back */
@@ -1910,7 +2037,9 @@ static void pad_poll_mouse(uint32_t* ctl, int* mrx, int* mry)
     if (sy != 0.0f) *mry = pad_mouse_axis(sy, dz);   /* NSEvent deltaY > 0 = down, as the stick */
     { static int logged; static int lrx = -1, lry = -1;
       static uint32_t lb;
-      if (getenv("PS3_MOUSE_LOG") && logged < 400 && (*mrx != lrx || *mry != lry || b != lb)) {
+      /* (mes) read once: a getenv on every poll was 0.16% of the main thread's samples at m08 */
+      static int s_ml = -1; if (s_ml < 0) s_ml = getenv("PS3_MOUSE_LOG") ? 1 : 0;
+      if (s_ml && logged < 400 && (*mrx != lrx || *mry != lry || b != lb)) {
           logged++; lrx = *mrx; lry = *mry; lb = b;
           printf("[cellPad] mouse: d=(%d,%d)/16 px in %.1f ms -> rx=%d ry=%d buttons=0x%X\n",
                  dx, dy, (double)dt, *mrx, *mry, b); fflush(stdout); } }
@@ -1982,8 +2111,50 @@ static int pad_key_bound(unsigned vk)
 }
 
 #if defined(_WIN32) && PAD_BACKEND_SDL2
+/* (input064, C1 in work/maps/input-latency.md) The focus and the keyboard layout, kept
+ * by a watcher thread of their own: GetForegroundWindow / GetWindowThreadProcessId /
+ * GetKeyboardLayout(another thread) go into the window manager, and a real log (#100)
+ * caught GetKeyboardLayout blocking the game's main thread for 193 ms inside
+ * cellPadGetInfo2. Here the pad read only loads two words; if the window manager
+ * stalls, only the watcher waits. Every 50 ms: a focus change counts after <= 50 ms, a
+ * layout switch is picked up <= 50 ms later. PS3_PAD_LAYOUT_WATCH=0 = the old in-call
+ * reads (each pad read asks Windows). */
+static volatile int  s_win_focus = -1;      /* -1: the watcher has not run yet */
+static volatile UINT_PTR s_win_hkl;
+static HANDLE s_win_watch;
+static void pad_win_watch_once(void)
+{
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    const DWORD tid = fg ? GetWindowThreadProcessId(fg, &pid) : 0;
+    const int focus = fg && pid == GetCurrentProcessId();
+    const HKL hkl = GetKeyboardLayout(tid);
+    __atomic_store_n(&s_win_hkl, (UINT_PTR)hkl, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_win_focus, focus, __ATOMIC_RELEASE);
+}
+static DWORD WINAPI pad_win_watch_main(LPVOID unused)
+{
+    (void)unused;
+    for (;;) { pad_win_watch_once(); Sleep(50); }
+    return 0;
+}
+static int pad_win_watch_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("PS3_PAD_LAYOUT_WATCH");
+        on = !(e && e[0] == '0');
+        if (on) {
+            pad_win_watch_once();   /* the first values before the first read */
+            s_win_watch = CreateThread(NULL, 0, pad_win_watch_main, NULL, 0, NULL);
+            if (!s_win_watch) on = 0;
+        }
+    }
+    return on;
+}
 static int pad_win_focused(void)
 {
+    if (pad_win_watch_on()) return __atomic_load_n(&s_win_focus, __ATOMIC_ACQUIRE) > 0;
     HWND fg = GetForegroundWindow();
     if (!fg) return 0;
     DWORD pid = 0;
@@ -2029,6 +2200,11 @@ static const unsigned char kWinVkMac[][2] = {
  * state at this instant, not a queue the window thread drains every few
  * ms). Only while a window of this process has the focus and no menu is
  * open; only the keys some control uses are asked for. */
+static volatile uint32_t s_rk_scan[16], s_rk_vk[8];   /* (input064) C3, PS3_PAD_RAW_KEYS: below */
+static volatile int s_rk_failed;
+static int pad_raw_keys_on(void);
+static int pad_rk_vk(unsigned vk);
+static int pad_rk_scan(unsigned sc);
 static void pad_win_keys(uint32_t keys[4], const PadInputMap* map)
 {
     if (!pad_kbm_on() || cellPad_host_overlay_open() || !(pad_win_focused() || pad_kbm_test())) return;
@@ -2036,10 +2212,13 @@ static void pad_win_keys(uint32_t keys[4], const PadInputMap* map)
     for (int c = 0; c < PIM_N_CONTROLS; c++)
         for (int w = 0; w < 4; w++) want[w] |= map->key[c][w];
     if (!(want[0] | want[1] | want[2] | want[3])) return;
+    const int rk = pad_raw_keys_on() && !__atomic_load_n(&s_rk_failed, __ATOMIC_ACQUIRE);   /* (input064) C3 */
+#define PAD_KEY_DOWN(vk) (rk ? pad_rk_vk(vk) : (GetAsyncKeyState(vk) & 0x8000) != 0)
     static HKL s_hkl;
     static int s_hkl_set;
     static unsigned char s_scan_vk[PAD_N_SCAN_KEYS];
-    const HKL hkl = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
+    const HKL hkl = pad_win_watch_on() ? (HKL)__atomic_load_n(&s_win_hkl, __ATOMIC_ACQUIRE)   /* (input064) C1 */
+                                       : GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
     if (!s_hkl_set || hkl != s_hkl) {
         for (int i = 0; i < PAD_N_SCAN_KEYS; i++)
             s_scan_vk[i] = (unsigned char)MapVirtualKeyExW(kWinScanMac[i][0], MAPVK_VSC_TO_VK_EX, hkl);
@@ -2049,24 +2228,26 @@ static void pad_win_keys(uint32_t keys[4], const PadInputMap* map)
 #define PAD_SET(mac)  (keys[(mac) >> 5] |= 1u << ((mac) & 31))
     /* Alt (unless a control uses it) or a Windows key held: a system chord
      * (Alt+Tab, Alt+F4, Win+...), not the game's -- Tab is SELECT. */
-    if (((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) ||
-        ((GetAsyncKeyState(VK_LMENU) & 0x8000) && !PAD_WANT(0x3Au)) ||
-        ((GetAsyncKeyState(VK_RMENU) & 0x8000) && !PAD_WANT(0x3Du)))
+    if (PAD_KEY_DOWN(VK_LWIN) || PAD_KEY_DOWN(VK_RWIN) ||
+        (PAD_KEY_DOWN(VK_LMENU) && !PAD_WANT(0x3Au)) ||
+        (PAD_KEY_DOWN(VK_RMENU) && !PAD_WANT(0x3Du)))
         return;
     /* Alt bound to a control and held (GitHub #68): the game gets it and the other keys, but not the second
      * key of the window's Alt chords -- Enter (fullscreen), Tab (Alt+Tab), F4 (quit) */
-    const int alt = ((GetAsyncKeyState(VK_LMENU) | GetAsyncKeyState(VK_RMENU)) & 0x8000) != 0;
+    const int alt = PAD_KEY_DOWN(VK_LMENU) || PAD_KEY_DOWN(VK_RMENU);
     for (int i = 0; i < PAD_N_SCAN_KEYS; i++) {
         const unsigned mac = kWinScanMac[i][1];
-        if (PAD_WANT(mac) && s_scan_vk[i] && (GetAsyncKeyState(s_scan_vk[i]) & 0x8000)) PAD_SET(mac);
+        if (!PAD_WANT(mac)) continue;
+        if (rk ? pad_rk_scan(kWinScanMac[i][0]) : (s_scan_vk[i] && (GetAsyncKeyState(s_scan_vk[i]) & 0x8000))) PAD_SET(mac);
     }
     for (int i = 0; i < PAD_N_VK_KEYS; i++) {
         const unsigned mac = kWinVkMac[i][1];
         if (alt && (mac == 0x24u || mac == 0x30u || mac == 0x76u)) continue;
-        if (PAD_WANT(mac) && (GetAsyncKeyState(kWinVkMac[i][0]) & 0x8000)) PAD_SET(mac);
+        if (PAD_WANT(mac) && PAD_KEY_DOWN(kWinVkMac[i][0])) PAD_SET(mac);
     }
     /* keypad Enter is VK_RETURN too: one Enter for both */
-    if (!alt && PAD_WANT(0x4Cu) && (GetAsyncKeyState(VK_RETURN) & 0x8000)) PAD_SET(0x4Cu);
+    if (!alt && PAD_WANT(0x4Cu) && PAD_KEY_DOWN(VK_RETURN)) PAD_SET(0x4Cu);
+#undef PAD_KEY_DOWN
 #undef PAD_WANT
 #undef PAD_SET
 }
@@ -2093,6 +2274,7 @@ static int    s_abs_have, s_abs_x, s_abs_y;
 static void pad_host_raw_mouse(const RAWMOUSE* m)
 {
     if (!__atomic_load_n(&g_pad_mouse_captured, __ATOMIC_ACQUIRE) && !pad_kbm_test()) { s_abs_have = 0; return; }
+    if (m->lLastX || m->lLastY || m->usButtonFlags) ilp_host_event(pad_now_us());   /* (input064) the probe */
     if (m->usFlags & MOUSE_MOVE_ABSOLUTE) {
         /* tablets, remote desktop: absolute 0..65535 -> pixel deltas */
         const int vd = (m->usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
@@ -2122,14 +2304,50 @@ static void pad_host_raw_mouse(const RAWMOUSE* m)
         __atomic_add_fetch(&g_pad_mouse_wheel, (int32_t)(short)m->usButtonData * 16 / WHEEL_DELTA, __ATOMIC_RELAXED);
 }
 
+/* (input064, C3 in work/maps/input-latency.md) PS3_PAD_RAW_KEYS=1, off by default: the keys
+ * from raw input on this thread (RIDEV_INPUTSINK keyboard) into two bitmaps -- by scan code
+ * (set 1, 0x100 = the E0 prefix) and by virtual key -- that the game's pad read loads, instead
+ * of ~70 GetAsyncKeyState system calls per read on the game's main thread. Keys by position
+ * need no layout lookup at all (the scan code IS the position). Off by default: a key held
+ * while the raw input registration starts is seen only at its next change, and other
+ * programs that take raw keyboard input for the whole session (some overlays) can hide it. */
+static int pad_raw_keys_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3_PAD_RAW_KEYS"); on = e && *e && *e != '0'; }
+    return on;
+}
+static void pad_rk_set(volatile uint32_t* m, unsigned i, int down)
+{
+    if (down) __atomic_or_fetch(&m[i >> 5], 1u << (i & 31), __ATOMIC_RELAXED);
+    else      __atomic_and_fetch(&m[i >> 5], ~(1u << (i & 31)), __ATOMIC_RELAXED);
+}
+static void pad_host_raw_key(const RAWKEYBOARD* k)
+{
+    if (k->MakeCode == 0 || k->MakeCode > 0x7F) return;   /* fake keys (e.g. 0xFF: the Pause sequence's part) */
+    const int down = !(k->Flags & RI_KEY_BREAK);
+    const unsigned scan = (unsigned)k->MakeCode | ((k->Flags & RI_KEY_E0) ? 0x80u : 0u);
+    pad_rk_set(s_rk_scan, scan, down);
+    unsigned vk = k->VKey;
+    /* the generic modifiers as the sided ones GetAsyncKeyState reports */
+    if (vk == VK_SHIFT)   vk = k->MakeCode == 0x36 ? VK_RSHIFT : VK_LSHIFT;
+    if (vk == VK_CONTROL) vk = (k->Flags & RI_KEY_E0) ? VK_RCONTROL : VK_LCONTROL;
+    if (vk == VK_MENU)    vk = (k->Flags & RI_KEY_E0) ? VK_RMENU : VK_LMENU;
+    if (vk < 256) pad_rk_set(s_rk_vk, vk, down);
+    ilp_host_event(pad_now_us());   /* (input064) the probe */
+}
+static int pad_rk_vk(unsigned vk) { return vk < 256 && (s_rk_vk[vk >> 5] >> (vk & 31) & 1u); }
+static int pad_rk_scan(unsigned sc) { return sc < 256 && (s_rk_scan[sc >> 5] >> (sc & 31) & 1u); }
+
 static LRESULT CALLBACK pad_host_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_INPUT) {
         RAWINPUT ri;
         UINT sz = sizeof ri;
-        if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
-            ri.header.dwType == RIM_TYPEMOUSE)
-            pad_host_raw_mouse(&ri.data.mouse);
+        if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1) {
+            if (ri.header.dwType == RIM_TYPEMOUSE) pad_host_raw_mouse(&ri.data.mouse);
+            else if (ri.header.dwType == RIM_TYPEKEYBOARD) pad_host_raw_key(&ri.data.keyboard);
+        }
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
@@ -2152,6 +2370,14 @@ static DWORD WINAPI pad_host_thread_main(LPVOID arg)
         rid.dwFlags = RIDEV_INPUTSINK; rid.hwndTarget = hwnd;
         if (!hwnd || !RegisterRawInputDevices(&rid, 1, sizeof rid))
             fprintf(stderr, "[cellPad] raw mouse input unavailable (error %lu): no mouse camera\n", (unsigned long)GetLastError());
+        if (hwnd && pad_raw_keys_on()) {   /* (input064) C3: PS3_PAD_RAW_KEYS */
+            RAWINPUTDEVICE kb;
+            kb.usUsagePage = 0x01; kb.usUsage = 0x06;   /* generic desktop: keyboard */
+            kb.dwFlags = RIDEV_INPUTSINK; kb.hwndTarget = hwnd;
+            const int ok = RegisterRawInputDevices(&kb, 1, sizeof kb) != 0;
+            fprintf(stderr, "[cellPad] PS3_PAD_RAW_KEYS: keys from raw input %s\n", ok ? "on" : "unavailable (GetAsyncKeyState as before)");
+            if (!ok) __atomic_store_n(&s_rk_failed, 1, __ATOMIC_RELEASE);
+        }
     }
     if (!pad_sdl_off()) pad_sdl_init_subsystem();
     SetEvent(s_host_ready);
@@ -2200,6 +2426,12 @@ static void pad_poll_keys(int merge)
           s_menu_keys[i] = menu ? 0xFFFFFFFFu : s_menu_keys[i] & keys[i];
           keys[i] &= ~s_menu_keys[i];
       } }
+    { const int sh = (int)((keys[0x38 >> 5] >> (0x38 & 31)) & 1u) | (int)((keys[0x3C >> 5] >> (0x3C & 31)) & 1u);
+      s_map_shift = sh;   /* [map] */
+      if (sh && pad_now_us() < s_map_up_until_us) {
+          keys[0x38 >> 5] &= ~(1u << (0x38 & 31));
+          keys[0x3C >> 5] &= ~(1u << (0x3C & 31));
+      } }
     uint32_t ctl = 0;
     if (keys[0] | keys[1] | keys[2] | keys[3])
         for (int c = 0; c < PIM_N_CONTROLS; c++)
@@ -2213,6 +2445,8 @@ static void pad_poll_keys(int merge)
     /* Stick axes: 0 = left/up, 255 = right/down. */
     int lx = pad_dir_axis(ctl, PIM_LS_LEFT, PIM_LS_RIGHT, 128);
     int ly = pad_dir_axis(ctl, PIM_LS_UP, PIM_LS_DOWN, 128);
+    s_left_keys = lx != 128 || ly != 128;   /* [map] */
+    s_left_lx = lx; s_left_ly = ly;
     int rx = pad_dir_axis(ctl, PIM_RS_LEFT, PIM_RS_RIGHT, 128);
     int ry = pad_dir_axis(ctl, PIM_RS_UP, PIM_RS_DOWN, 128);
     if (mrx >= 0) rx = mrx;   /* mouse motion wins over I/J/K/L while it moves */
@@ -2504,7 +2738,9 @@ s32 cellPadInit(u32 max_connect)
 
     pad_map_load();   /* PS3_INPUT_MAP, before the first poll reads it */
     pad_lock();
-    pad_init_backend();
+    pad_sdl_list_lock();   /* SDL_InitSubSystem queues joystick ADDED events: not while the pump drains them */
+    pad_init_backend();    /* (the controller thread it starts waits for the list lock until this returns) */
+    pad_sdl_list_unlock();
     pad_unlock();
 
     /* Do an initial poll to detect connected controllers */
@@ -2700,6 +2936,77 @@ static unsigned long long pad_route_us(void)
     return (unsigned long long)ts.tv_sec * 1000000ull + (unsigned long long)ts.tv_nsec / 1000ull;
 #endif
 }
+/* (ft1, 2026-11-19) closed-loop steering of a replayed route (bench only; off unless PS3_PAD_STEER / _REC are set).
+ * The street route splits at the cathedral gate because Cole moves relative to the follow camera, whose heading differs
+ * by a few degrees from run to run. PS3_PAD_STEER_REC=<ea>:<file> logs, at every replayed pad read, the route's guest ms
+ * and the two horizontal floats of a guest position vector at <ea> (big-endian; inFAMOUS 2's (x, y, height, 1) in cm,
+ * e.g. 0x00A75560 on the street save); PS3_PAD_STEER=<ea>:<file>[:<gain>[:<from ms>:<to ms>]] reads such a file of an
+ * on-route run and, between <from> and <to> (guest ms of the route), adds to the left stick's x the heading error toward
+ * the reference point 600 ms ahead (the actual heading from the last ~200 ms of movement): x = 0x80 + gain * angle (rad),
+ * limited to +-0x30. Positive gain = push right for a target on the right (the sign is the world's; a negative gain flips it). */
+static void pad_route_steer(unsigned int ms, CellPadData* data)
+{
+    static int s_on = -1; static uint32_t s_ea; static FILE* s_rec;
+    static float (*s_ref)[3]; static int s_nref, s_from = 6000, s_to = 40000; static double s_gain = 160.0;
+    static float s_hx[16], s_hy[16]; static unsigned int s_ht[16]; static int s_hn, s_said;
+    if (__builtin_expect(s_on == 0, 1)) return;
+    if (s_on < 0) {
+        s_on = 0;
+        const char* r = getenv("PS3_PAD_STEER_REC"); const char* e = getenv("PS3_PAD_STEER");
+        char path[512];
+        if (r && *r && sscanf(r, "%x:%511s", &s_ea, path) == 2 && (s_rec = fopen(path, "w")) != NULL) {
+            s_on = 1; printf("[cellPad] PS3_PAD_STEER_REC: position at 0x%08X -> %s\n", s_ea, path);
+        } else if (e && *e) {
+            char* q; s_ea = (uint32_t)strtoul(e, &q, 16);
+            if (*q == ':') {
+                q++; char* c = strchr(q, ':'); size_t n = c ? (size_t)(c - q) : strlen(q);
+                if (n < sizeof path) { memcpy(path, q, n); path[n] = 0; }
+                if (c) { s_gain = atof(c + 1); c = strchr(c + 1, ':'); if (c) { s_from = atoi(c + 1); c = strchr(c + 1, ':'); if (c) s_to = atoi(c + 1); } }
+                FILE* f = fopen(path, "r");
+                if (f) {
+                    int cap = 0; unsigned int t; float x, y;
+                    while (fscanf(f, "%u %f %f", &t, &x, &y) == 3) {
+                        if (s_nref == cap) { cap = cap ? cap * 2 : 4096; s_ref = (float (*)[3])realloc(s_ref, cap * sizeof *s_ref); }
+                        s_ref[s_nref][0] = (float)t; s_ref[s_nref][1] = x; s_ref[s_nref][2] = y; s_nref++;
+                    }
+                    fclose(f);
+                    if (s_nref > 10) s_on = 2;
+                }
+                printf("[cellPad] PS3_PAD_STEER: position at 0x%08X, %d reference points from %s, gain %.0f, guest %d..%d ms: %s\n",
+                       s_ea, s_nref, path, s_gain, s_from, s_to, s_on == 2 ? "on" : "OFF (no reference)");
+            }
+        }
+        fflush(stdout);
+        if (!s_on) return;
+    }
+    const float px = vm_read_f32(s_ea), py = vm_read_f32(s_ea + 4);
+    if (s_on == 1) { fprintf(s_rec, "%u %.3f %.3f\n", ms, px, py); if ((ms / 1000) % 5 == 0) fflush(s_rec); return; }
+    /* history: positions of the last reads (about one per frame) */
+    s_hx[s_hn & 15] = px; s_hy[s_hn & 15] = py; s_ht[s_hn & 15] = ms; s_hn++;
+    if ((int)ms < s_from || (int)ms > s_to || s_hn < 8) return;
+    int j = s_hn - 1, k = j;
+    while (k > s_hn - 16 && k > 0 && ms - s_ht[(k - 1) & 15] <= 200) k--;
+    const float vx = px - s_hx[k & 15], vy = py - s_hy[k & 15];
+    if (vx * vx + vy * vy < 25.0f) return;                 /* < 5 cm in 200 ms: standing */
+    const float tq = (float)ms + 600.0f;
+    int a = 0; while (a + 1 < s_nref && s_ref[a + 1][0] <= tq) a++;
+    float tx = s_ref[a][1], ty = s_ref[a][2];
+    if (a + 1 < s_nref && s_ref[a + 1][0] > s_ref[a][0]) {
+        const float w = (tq - s_ref[a][0]) / (s_ref[a + 1][0] - s_ref[a][0]);
+        if (w > 0 && w < 1) { tx += w * (s_ref[a + 1][1] - tx); ty += w * (s_ref[a + 1][2] - ty); }
+    }
+    const float dx = tx - px, dy = ty - py;
+    const double ang = atan2((double)vx * dy - (double)vy * dx, (double)vx * dx + (double)vy * dy);   /* + = target to the left (x right, y forward) */
+    int sx = (int)lround(-s_gain * ang);
+    if (sx > 0x30) sx = 0x30; if (sx < -0x30) sx = -0x30;
+    const int lx = (int)data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] + sx;
+    data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = (u16)(lx < 0 ? 0 : lx > 0xFF ? 0xFF : lx);
+    if (!s_said || (ms / 1000) != (unsigned)s_said) {
+        if (ms % 1000 < 40) printf("[cellPad] steer %u ms: pos %.0f %.0f ref %.0f %.0f err %.1f deg stick x %+d\n", ms, px, py, tx, ty, ang * 57.2958, sx);
+        s_said = (int)(ms / 1000);
+    }
+}
+
 static void pad_route_apply(u32 port_no, CellPadData* data)
 {
     static int s_init = 0, s_mode = 0;           /* 1 record, 2 replay */
@@ -2738,12 +3045,19 @@ static void pad_route_apply(u32 port_no, CellPadData* data)
         fflush(stdout);
     }
     if (!s_mode) return;
+    /* (deck) PS3_TB_FRAMESTEP_US (sys_timer.c): from the anchor on, the guest clock moves a fixed step
+     * per frame and the route is replayed on that clock -- the same path in every run */
+    extern int ppu_timebase_framestep_arm(void);
+    extern uint64_t ppu_timebase_framestep_us(void);
+    static int s_fs;
     if (!s_t0) {
         if (s_anchor && !pad_watch_exists(s_anchor)) return;
-        s_t0 = pad_route_us();
-        printf("[cellPad] pad route: anchor reached, %s starts\n", s_mode == 1 ? "recording" : "replay"); fflush(stdout);
+        s_fs = s_mode == 2 && ppu_timebase_framestep_arm();
+        s_t0 = s_fs ? ppu_timebase_framestep_us() : pad_route_us();
+        printf("[cellPad] pad route: anchor reached, %s starts%s\n", s_mode == 1 ? "recording" : "replay",
+               s_fs ? " (frame-stepped guest clock)" : ""); fflush(stdout);
     }
-    const unsigned int ms = (unsigned int)((pad_route_us() - s_t0) / 1000ull);
+    const unsigned int ms = (unsigned int)(((s_fs ? ppu_timebase_framestep_us() : pad_route_us()) - s_t0) / 1000ull);
     if (s_mode == 1) {
         if (!data->len) return;                      /* not a fresh packet: the game ignores it */
         if (s_have_last && !memcmp(s_last, data->button, sizeof s_last)) return;
@@ -2767,6 +3081,7 @@ static void pad_route_apply(u32 port_no, CellPadData* data)
         return;
     }
     memcpy(&data->button[2], &s_w[s_i][2], (PAD_ROUTE_WORDS - 2) * sizeof(u16));   /* words 0-1 stay live */
+    pad_route_steer(ms, data);   /* (ft1) PS3_PAD_STEER / PS3_PAD_STEER_REC (bench only, off by default) */
 }
 
 static s32 pad_get_data(u32 port_no, CellPadData* data_guest)
@@ -3099,6 +3414,31 @@ skip_inject: ;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = hs->analog_ry;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;
+    /* What is held when the F2 menu closes (the Circle or Esc that closed it, a Cross) stays away from the
+     * game until it is let go, whatever sent it (a controller, a key, PAD_SCRIPT / PAD_FILE): closing the
+     * menu must not also dive-roll, jump or press Back in the game's own menu. */
+    if (port_no == 0) {
+        static int pk_was_open;
+        static uint16_t pk_hold;
+        const int open = g_pad_overlay_open != 0;
+        const uint16_t b = (uint16_t)((data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF) | ((data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8));
+        if (pk_was_open && !open) pk_hold = b;
+        pk_hold &= b;
+        if (pk_hold) {
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (uint16_t)~(pk_hold & 0xFF);
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (uint16_t)~(pk_hold >> 8);
+        }
+        pk_was_open = open;
+    }
+    /* a cutscene movie skips when a held START / CROSS fills its ring (libs/game/inf2_movie_skip.c; PS3_MOVIE_SKIP=0 = off) */
+    if (port_no == 0) {
+        const uint16_t keep = inf2_movie_skip_pad((uint16_t)((data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF) |
+                                                             ((data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8)));
+        if (keep) {   /* the buttons that just skipped stay away from the game until let go */
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (uint16_t)~(keep & 0xFF);
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (uint16_t)~(keep >> 8);
+        }
+    }
 
     /* Pressure-sensitive buttons (only meaningful if PRESS_ON) */
     if (setting & CELL_PAD_SETTING_PRESS_ON) {
@@ -3198,6 +3538,15 @@ emit:
     }
     pad_route_apply(port_no, data);   /* PS3_PAD_RECORD / PS3_PAD_REPLAY */
     pad_trace_packet(port_no, data);
+    if (port_no == 0 && ilp_on()) {   /* (input064) the probe: the frame's read, and whether the packet changed */
+        static u16 s_prev[CELL_PAD_MAX_CODES];
+        int changed = 0;
+        if (data->len) {
+            changed = memcmp(s_prev, data->button, sizeof s_prev) != 0;
+            memcpy(s_prev, data->button, sizeof s_prev);
+        }
+        ilp_pad_read(changed);
+    }
     {
         unsigned int ea = (unsigned int)(uintptr_t)data_guest;
         vm_write32((unsigned long long)ea + 0, (unsigned int)data->len);   /* len (s32) */
@@ -3255,8 +3604,262 @@ static s32 pad_get_info(CellPadInfo2* info)
     return CELL_OK;
 }
 
+/* (input064, C2 in work/maps/input-latency.md) PS3_INPUT_PACE (on; =0 off): with a
+ * frame cap set, the cap's beat moves from the present (the draw engine sleeps in
+ * vk_frame_limit, AFTER the game has read the pad for the next frame) to here, the game's
+ * first pad call of each frame (cellPadGetInfo2 from 0x199DA8, right after its clock tick
+ * and before its simulation step). The game then reads its inputs as late as the cap
+ * allows and the frame goes straight to the screen: about one cap period less between a
+ * press and the picture. The game sees the same inputs in the same order; what moves is
+ * the moment it samples them. What in the game depends on that moment (input-latency.md
+ * section 7, C2): nothing found -- its dt comes from its clock tick 0x89610, which runs
+ * before this call on the same beat; its button edges and hold timers compare packets and
+ * its own tick stamps inside one call. The cost: the present follows the frame's own build
+ * time, so build jitter shows (+1.7 ms frame-time p99 at a 60 cap) instead of being slept away.
+ * g_ps3_input_pace_us: the cap's period, kept by vk_frame_limit (0 = no cap: no wait). */
+volatile unsigned g_ps3_input_pace_us;
+/* (cap, 2026-11-30) frames paced here: in some scenes (the opening's Beast fight, request: "the frame rate cap is not
+ * working", 136-200 fps at a 120 cap) the game's frame thread does not call GetInfo2 each frame, so no beat was
+ * kept anywhere; vk_frame_limit keeps it at the present while this count stands still. */
+volatile unsigned g_ps3_input_paced;
+volatile unsigned g_ps3_flip_calls;   /* _cellGcmSetFlipCommand: one per frame the game builds */
+static volatile unsigned long s_flip_tid;   /* the thread that writes the flips: the game's main loop */
+
+/* (input-c4, C4 in work/maps/input-latency.md) PS3_INPUT_PACE=2 (the default; =1 C2 only): also when the draw engine,
+ * not a cap, sets the pace. The game's end of frame (0x13C21C) waits in 0x13ACE8 until our
+ * draw engine has reached the PREVIOUS frame's reference, then writes this frame's flip.
+ * When the draw engine is the slow side, that wait is time between the pad read (top of the
+ * frame) and the picture: the frame was built from inputs read that long before it could go
+ * anywhere (measured: ~7 ms of the read -> flip 11.5 ms at PS3_DBG_PRESENT_DELAY_US=8000).
+ * Measured (PS3_POLLTOP at that setting): most of main's wait is not 0x13ACE8 (~1 ms a frame)
+ * but 0x350CE0, its wait for the SPU light job's kicker to reach state 4 (~5 ms), whose states
+ * 0/1 wait for RSX labels 0x850/0x860: also the draw engine's timeline.
+ * C4 measures those two waits and sleeps before the next read so main reaches them just as
+ * they are released: the draw engine was drawing the previous frame meanwhile, so mostly only
+ * the read moves later (with PS3_DBG_PRESENT_DELAY_US's busy-wait as the slow draw engine, main's
+ * build then overlaps the draw engine's real work instead of that spin: -2% fps there, an
+ * artifact of the stand-in; on a really GPU-bound setting fps and lows are not worse: map C4).
+ *   - the waits: both poll with an inline sc usleep (0x13ACE8: usleep(5); 0x350CE0: usleep(10)),
+ *     so the syscall's lr is the return of their call: 0x13C280 (0x13ACE8's only call site)
+ *     and 0x1EF2A0 (the main loop's call of 0x350CE0) -- sys_timer_usleep hands us the polls
+ *     whose lr is in PS3_INPUT_PACE_WAIT_LR (hex, ',' between; default 13C280,1EF2A0), on the
+ *     flip thread only; a site's wait = its first poll's start -> last poll's end, 0 when it
+ *     was already released.
+ *   - the sleep is stepped to leave PS3_INPUT_PACE_MARGIN_US (default 1000) of wait, at most
+ *     25 ms; nothing under 300 us (pad_c4_pace below).
+ *   - the fps guard: the flip period with the sleep is checked against the period measured
+ *     without it, and a frame that comes late shrinks the sleep (pad_c4_pace).
+ *     On a main-bound PC there is no such wait and C4 never sleeps.
+ * dt is unchanged in kind: the game clock 0x89610 ticks before this call (as with C2); the
+ * interval between frames stays the draw engine's. */
+typedef void (*ps3_usleep_note_fn)(unsigned lr, unsigned long long usec);
+extern ps3_usleep_note_fn g_ps3_usleep_note;   /* runtime/syscalls/sys_timer.c */
+enum { C4_LRS = 4 };
+static unsigned s_c4_lr[C4_LRS] = { 0x13C280u, 0x1EF2A0u };   /* the ref wait 0x13ACE8, the light wait 0x350CE0 */
+static unsigned s_c4_nlr = 2;
+static unsigned long long s_c4_margin = 1000;
+static unsigned long long s_rw_first[C4_LRS], s_rw_end[C4_LRS];   /* this frame's polls per site (flip thread) */
+static volatile unsigned long long s_c4_wait = ~0ull;   /* the last flipped frame's waits (us; ~0 = none yet) */
+static unsigned long long s_c4_flip_t, s_c4_period;     /* the last flip's time, flip -> flip (us) */
+extern volatile int g_gcm_kw_timing;                    /* libs/video/cellGcmSys.c */
+unsigned long long cellGcm_walker_idle_us(unsigned long long* total_us);
+static unsigned long long s_c4_starve;                  /* the walker's idle run when this frame's flip came (us) */
+static unsigned long long s_c4_starve_us;               /* PS3_INPUT_PACE_STARVE_US: > 0 = a slept frame the walker
+                                                           waited longer than this for is late */
+static void pad_c4_poll(unsigned lr, unsigned long long usec)
+{
+    unsigned i = 0;
+    while (i < s_c4_nlr && s_c4_lr[i] != lr) i++;
+    if (i == s_c4_nlr || pad_thread_id() != s_flip_tid) return;
+    const unsigned long long now = pad_now_us();
+    if (!s_rw_first[i]) s_rw_first[i] = now;
+    s_rw_end[i] = now + usec;
+}
+void cellPad_note_flip(void)
+{
+    __atomic_add_fetch(&g_ps3_flip_calls, 1u, __ATOMIC_RELEASE);
+    s_flip_tid = pad_thread_id();
+    if (g_ps3_usleep_note) {
+        unsigned long long w = 0;
+        for (unsigned i = 0; i < s_c4_nlr; i++) {
+            if (s_rw_first[i]) w += s_rw_end[i] - s_rw_first[i];
+            s_rw_first[i] = 0;
+        }
+        s_c4_starve = cellGcm_walker_idle_us(NULL);
+        const unsigned long long now = pad_now_us();
+        s_c4_period = s_c4_flip_t ? now - s_c4_flip_t : 0;
+        s_c4_flip_t = now;
+        s_c4_wait = w;
+    }
+}
+int ps3_input_pace_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("PS3_INPUT_PACE");
+        on = (e && e[0] == '0') ? 0 : (e && e[0] == '1') ? 1 : 2;   /* (input064) C2 on by default since 2026-11-25, C4 too (input-c4: map C4) */
+        if (on == 2) {
+            const char* l = getenv("PS3_INPUT_PACE_WAIT_LR");
+            const char* m = getenv("PS3_INPUT_PACE_MARGIN_US");
+            if (l && *l) {                     /* hex return addresses, ',' between */
+                s_c4_nlr = 0;
+                for (char* q = (char*)l; *q && s_c4_nlr < C4_LRS; ) {
+                    const unsigned v = (unsigned)strtoul(q, &q, 16);
+                    if (v) s_c4_lr[s_c4_nlr++] = v;
+                    while (*q == ',' || *q == ' ') q++;
+                    if (*q && !((*q >= '0' && *q <= '9') || ((*q | 0x20) >= 'a' && (*q | 0x20) <= 'f'))) break;
+                }
+            }
+            if (m && *m) s_c4_margin = strtoull(m, NULL, 10);
+            { const char* v = getenv("PS3_INPUT_PACE_STARVE_US"); if (v && *v) s_c4_starve_us = strtoull(v, NULL, 10); }
+            g_gcm_kw_timing = 1;
+            if (s_c4_nlr) g_ps3_usleep_note = pad_c4_poll;
+            else on = 1;
+        }
+        fprintf(stderr, "[cellPad] PS3_INPUT_PACE: %s (wait sites %u, first lr 0x%X, margin %llu us)\n",
+                on == 2 ? "2 (default): a frame cap waits before the game's pad read, and uncapped the read waits out the draw engine's queue"
+                : on ? "1: a frame cap waits before the game's pad read, not before the present (no uncapped wait)"
+                     : "off (=0): a frame cap waits before the present",
+                s_c4_nlr, s_c4_lr[0], s_c4_margin);
+    }
+    return on;
+}
+static void pad_sleep_until(unsigned long long next)
+{
+    unsigned long long now;
+#ifdef _WIN32
+    static HANDLE timer;
+    if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    for (;;) {
+        now = pad_now_us();
+        if (now >= next) break;
+        const unsigned long long left = next - now;
+        if (left > 1500 && timer) {           /* > 1.5 ms: sleep to ~1 ms short, then spin */
+            LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((left - 1000) * 10);
+            if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, 100);
+            else Sleep(1);
+        } else {
+            YieldProcessor();
+        }
+    }
+#else
+    while ((now = pad_now_us()) < next) {
+        const unsigned long long left = next - now;
+        if (left > 1000) { struct timespec ts = { 0, (long)((left - 500) * 1000) }; nanosleep(&ts, NULL); }
+    }
+#endif
+}
+/* C4: once a frame, after C2's beat (a met cap leaves no wait, so C4 then sleeps 0) */
+/* The controller (C4 in work/maps/input-latency.md). Each frame: w = the last frame's light + ref
+ * waits, p = its flip -> flip period.
+ *   CAL  8 frames that do not sleep: p_ref = their median period (what the draw engine sets).
+ *   RUN  sleep s, stepped toward leaving the margin of wait (m = margin + extra):
+ *        w > m -> s += (w - m) / 4; w < m -> s -= (m - w) / 2 (up slowly, down fast). Sleeping also shortens the frame's
+ *        own build (SPU jobs kicked at the last frame's end are done by the read), so s is
+ *        found by stepping, not computed from one frame's wait.
+ *        A frame that slept and then had no wait at all came late (the draw engine may have
+ *        idled for it): s -> 3/4 s - 500 us, the margin + 500 us (to +4 ms; -5 us a frame).
+ *        The fps guard: every 32 frames the median period is checked against p_ref; above
+ *        p_ref + 2% + 200 us -> s = 0 and a back-off of 64 frames without sleep (doubling to
+ *        4096 while it repeats; back to 64 after a check that passes). A main-bound PC has no
+ *        wait (w ~ 0), so s stays 0 there. Every 480 frames -> CAL again (a new p_ref).
+ * Measured (map C4): GPU-bound (PS3RECOMP_RENDER_SCALE=4) read->shown p50 -6 ms city / -8 ms gameplay,
+ * p99 -13..-42 ms, fps and 1% lows not worse; main-bound PCs: no sleep, nothing changes. With the
+ * busy-wait stand-in (PS3_DBG_PRESENT_DELAY_US) gameplay loses ~2% (main's build meets the draw
+ * engine's work instead of its spin). On by default (the maintainer's rule); PS3_INPUT_PACE=1 = C2 only. */
+static int c4_cmp(const void* a, const void* b)
+{
+    const unsigned long long x = *(const unsigned long long*)a, y = *(const unsigned long long*)b;
+    return x < y ? -1 : x > y;
+}
+static unsigned long long c4_median(const unsigned long long* v, unsigned n)
+{
+    unsigned long long t[32];
+    memcpy(t, v, n * sizeof *t);
+    qsort(t, n, sizeof *t, c4_cmp);
+    return t[n / 2];
+}
+static void pad_c4_pace(void)
+{
+    enum { NCAL = 8, NCHK = 32 };
+    static int run;
+    static unsigned long long s, extra, p_ref, t_log, cal[NCAL], chk[NCHK];
+    static unsigned n_cal, n_chk, n_run, cool, backoff = 64, slept;
+    static unsigned long long st_n, st_sleep, st_wait, st_late, st_slow, st_frames, st_cal;
+    static unsigned long long st_starve, st_starve_n, st_starve_sl, st_starve_sl_n, l_idle;
+    const unsigned long long w = s_c4_wait, p = s_c4_period, sv = s_c4_starve;
+    if (w == ~0ull) return;
+    st_frames++; st_wait += w;
+    if (sv) { st_starve += sv; st_starve_n++; if (slept) { st_starve_sl += sv; st_starve_sl_n++; } }
+    if (extra) extra = extra > 5 ? extra - 5 : 0;
+    const unsigned long long m = s_c4_margin + extra;
+    if (cool) { cool--; s = 0; run = 0; n_cal = 0; }
+    else if (!run) {
+        s = 0;
+        if (p && p < 1000000) cal[n_cal++] = p;
+        if (n_cal >= NCAL) { p_ref = c4_median(cal, NCAL); run = 1; n_chk = n_run = 0; n_cal = 0; st_cal++; }
+    } else {
+        if (slept && (w == 0 || (s_c4_starve_us && sv > s_c4_starve_us))) {   /* came late */
+            st_late++;
+            s = s * 3 / 4 > 500 ? s * 3 / 4 - 500 : 0;
+            extra = extra + 500 > 4000 ? 4000 : extra + 500;
+        } else if (w > m) s += (w - m) / 4;
+        else s = s > (m - w) / 2 ? s - (m - w) / 2 : 0;
+        if (s > 25000) s = 25000;
+        if (slept && p && p < 1000000) chk[n_chk++] = p;
+        if (n_chk >= NCHK) {
+            n_chk = 0;
+            if (c4_median(chk, NCHK) > p_ref + p_ref / 50 + 200) {   /* the sleep costs fps */
+                st_slow++; s = 0; run = 0; cool = backoff;
+                backoff = backoff * 2 > 4096 ? 4096 : backoff * 2;
+            } else backoff = 64;
+        }
+        if (run && ++n_run >= 480) { run = 0; n_cal = 0; }   /* s is kept: CAL frames do not sleep */
+    }
+    const unsigned long long sl = run && s >= 300 ? s : 0;
+    slept = sl != 0;
+    const unsigned long long now = pad_now_us();
+    if (sl) { st_n++; st_sleep += sl; pad_sleep_until(now + sl); }
+    if (!t_log) t_log = now;
+    else if (now - t_log >= 10000000ull) {
+        unsigned long long idle = 0; cellGcm_walker_idle_us(&idle);
+        fprintf(stderr, "[cellPad] C4 10 s: %llu frames, slept in %llu, mean sleep %.2f ms, mean wait (light+ref) %.2f ms, "
+                        "late %llu, fps checks failed %llu, calibrated %llu (period %.2f ms), margin +%llu us, back-off %u; "
+                        "walker idle %.0f ms/s, starved at the flip %llu frames (mean %.2f ms), of them slept %llu (mean %.2f ms)\n",
+                st_frames, st_n, st_frames ? st_sleep / 1000.0 / st_frames : 0.0,
+                st_frames ? st_wait / 1000.0 / st_frames : 0.0, st_late, st_slow, st_cal, p_ref / 1000.0, extra, cool,
+                (idle - l_idle) / 1000.0 / ((now - t_log) / 1e6), st_starve_n, st_starve_n ? st_starve / 1000.0 / st_starve_n : 0.0,
+                st_starve_sl_n, st_starve_sl_n ? st_starve_sl / 1000.0 / st_starve_sl_n : 0.0);
+        l_idle = idle;
+        st_n = st_sleep = st_wait = st_late = st_slow = st_frames = st_cal = 0; t_log = now;
+        st_starve = st_starve_n = st_starve_sl = st_starve_sl_n = 0;
+    }
+}
+static void pad_front_pace(void)
+{
+    const int mode = ps3_input_pace_on();
+    if (!mode) return;
+    static unsigned s_last_flip = ~0u;
+    if (pad_thread_id() != s_flip_tid) return;   /* GetInfo2's other caller (0x2E86A0) may be another thread */
+    const unsigned fc = __atomic_load_n(&g_ps3_flip_calls, __ATOMIC_ACQUIRE);
+    if (fc == s_last_flip) return;            /* once a frame (GetInfo2 has a second caller) */
+    s_last_flip = fc;
+    const unsigned long long per = __atomic_load_n(&g_ps3_input_pace_us, __ATOMIC_ACQUIRE);
+    static unsigned long long next;
+    __atomic_add_fetch(&g_ps3_input_paced, 1u, __ATOMIC_RELEASE);   /* (cap) the present's backstop sees the beat kept here */
+    if (!per) next = 0;
+    else {
+        const unsigned long long now = pad_now_us();
+        if (!next || now > next + per) next = now;   /* first frame, or late: a new beat */
+        else next += per;
+        pad_sleep_until(next);
+    }
+    if (mode == 2) pad_c4_pace();
+}
+
 static s32 pad_get_info2(CellPadInfo2* info_guest)
 {
+    pad_front_pace();   /* (input064) PS3_INPUT_PACE */
     if (!s_pad_initialized)
         return CELL_PAD_ERROR_NOT_OPENED;
 
@@ -3470,7 +4073,7 @@ static s32 pad_set_act_direct(u32 port_no, CellPadActParam* param)
      * the send is a write to the device and can block. */
     if (changed) {
         if (s_sdl_thr_on) __atomic_store_n(&r->dirty, 1, __ATOMIC_RELEASE);
-        else { pad_lock(); pad_sdl_rumble_send((int)port_no); pad_unlock(); }
+        else { pad_lock(); pad_sdl_list_lock(); pad_sdl_rumble_send((int)port_no); pad_sdl_list_unlock(); pad_unlock(); }
     }
 #endif
     (void)changed;
@@ -3505,4 +4108,21 @@ s32 cellPadClearBuf(u32 port_no)
 
     /* Nothing to clear in our implementation -- state is polled fresh */
     return CELL_OK;
+}
+
+/* GitHub #120 (PR #130): on Linux, start SDL's game controller subsystem on
+ * the main thread before any other thread exists (main.cpp calls this just
+ * before the frame clock). Later, cellPadInit's SDL_InitSubSystem ran while
+ * the RSX thread started SDL video and pumped SDL's queue; sdl2-compat's
+ * unlocked joystick lists were then freed by both threads ("malloc():
+ * unaligned tcache chunk detected" while loading the controller database).
+ * cellPadInit still scans and opens the pads: pad_sdl_init_subsystem runs
+ * once (s_sdl_inited). Not on Windows: there the subsystem must start on the
+ * host input thread, whose message pump serves SDL's hidden hot-plug windows.
+ * PS3_PAD_SDL=0 turns it off with the rest of SDL input. */
+void cellPad_host_sdl_preinit(void)
+{
+#if PAD_BACKEND_SDL2 && !defined(_WIN32)
+    if (!pad_sdl_off()) pad_sdl_init_subsystem();
+#endif
 }

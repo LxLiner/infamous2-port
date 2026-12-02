@@ -213,6 +213,7 @@ static void ps3_hle_unresolved(uint32_t nid, ppu_context* ctx)
 }
 
 extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
+extern "C" void ppu_prof_stamp_ra(void* ctx, void* ra);
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
 /* (C functions: the body's own block-scope declarations of them took C linkage from the
  * extern "C" function they sat in before the drain wrapper below) */
@@ -279,7 +280,7 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
         return;
     }
     /* Guest-PC breadcrumb for the sampling profiler (see lv2_syscall). */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    ppu_prof_stamp_ra(ctx, __builtin_return_address(0));   /* (mes) resolved when read (sys_ppu_thread.c) */
     g_last_hle_nid = nid;
     /* Stamp the NAME here too, not only where a handler is found below.
      *

@@ -318,8 +318,14 @@ static DWORD WINAPI frame_clock(LPVOID)
             /* Window events at most every 4 ms, as before PS3_FRAMECLOCK_US:
              * a windowed pump is a dispatch_sync to the main thread, and this
              * loop now runs every 1 ms. */
+            /* (input064) PS3_PUMP_MS=<1..16> (default 4): on Linux / the Deck the keys and the mouse
+             * arrive through this pump (rsx_vulkan_backend.c VK_LNX_INPUT), so its period is up to
+             * that much input delay there (avg half); Windows reads them on cellPad's threads. */
             static ULONGLONG last_pump = 0;
-            if (now - last_pump >= 4 || now < last_pump) {
+            static int pump_ms = -1;
+            if (pump_ms < 0) { const char* e = getenv("PS3_PUMP_MS"); pump_ms = e && atoi(e) > 0 ? atoi(e) : 4;
+                               if (pump_ms > 16) pump_ms = 16; }
+            if (now - last_pump >= (ULONGLONG)pump_ms || now < last_pump) {
                 last_pump = now;
                 if (rsx_backend_pump() != 0) {
                     rsx_ok = 0;              /* window closed */

@@ -36,6 +36,7 @@
  * entries in place).
  */
 
+extern int g_rsx_wm_verify;              /* (S3) rsx_split.c: PS3RECOMP_RSX_WALKER_MASK_VERIFY */
 static int s_dl_on = -1;        /* 1 on (default), 0 off, -1 not initialised */
 static int s_dl_verify;         /* PS3RECOMP_ENG_DELTA_VERIFY */
 static int s_dl_stats;          /* the 5 s counters */
@@ -81,6 +82,7 @@ static struct {
     u32 nregs, regs[24];                  /* ... the registers (verify messages) */
     /* what the reuse rests on, as that draw left it */
     u32 frame, ev, surf_gen, zgen, tex_tgen, tex_gen, misc_gen, vp_gen, icon_gen;
+    u32 vp_start;                         /* (S2) the transform program's start (dl_prog_retarget) */
     int kn[DL_KNOBS], kn_now[DL_KNOBS];
     /* PROG */
     const eng_vp_memo* vp; const eng_fp_memo* fp;
@@ -95,6 +97,7 @@ static struct {
     rsx_dsp_surface sf; rsx_dsp_viewport vpt;
     /* TEX */
     int tex_ok;
+    int zsnap_ok; eng_zsnap_notes zsn;   /* (M3) volatile only through depth-snapshot notes */
     u32 textures[RSX_BE_MAX_TEXTURES]; rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES]; u32 tex_mask;
     u32 vtextures[RSX_BE_MAX_VERTEX_TEXTURES]; rsx_be_sampler_desc vsamplers[RSX_BE_MAX_VERTEX_TEXTURES]; u32 vtex_mask;
     /* PIPE */
@@ -259,6 +262,7 @@ static void dl_init(void)
     for (u32 i = 0; s_dl_on && i < sizeof diag / sizeof diag[0]; i++) if (getenv(diag[i])) { s_dl_on = 0; why = diag[i]; }
     { const char* k = getenv("PS3RECOMP_ENG_FP_KPATCH"); if (s_dl_on && k && *k == '1') { s_dl_on = 0; why = "PS3RECOMP_ENG_FP_KPATCH=1"; } }
     { const char* v = getenv("PS3RECOMP_ENG_DELTA_VERIFY"); s_dl_verify = s_dl_on && v && *v && *v != '0'; }
+    { const char* v = getenv("PS3RECOMP_RSX_WALKER_MASK_VERIFY"); g_rsx_wm_verify = v && *v == '1'; }   /* (S3) */
     memset(&s_dl, 0, sizeof s_dl);
     memset(&s_dlc, 0, sizeof s_dlc);
     memset(s_dl_dirty, 0, sizeof s_dl_dirty);
@@ -322,6 +326,19 @@ static u32 dl_scan(void)
     return grp;
 }
 
+/* (S3) PS3RECOMP_RSX_WALKER_MASK (rsx_split.c): the groups come from the walker with each END from the ring. */
+extern volatile u32 g_rsx_split_wmask, g_rsx_split_wend;
+extern int g_rsx_wm_verify;
+static u64 s_dlwm[2];                     /* verify: draws checked, draws whose diff had a group the walker's mask lacks */
+int rsx_split_wmask_on(void);
+static int s_dl_wm;                       /* the last draw took the walker's mask (the snapshot is not kept then) */
+const u8* rsx_draw_engine_dl_groups(const u8** blocks)
+{
+    if (s_dl_on < 0) return NULL;
+    *blocks = s_dl_bg;
+    return s_dl_rg;
+}
+
 /* The live switches the reused parts read (a change: the whole way). */
 static void dl_knobs(int* k)
 {
@@ -333,7 +350,7 @@ static void dl_knobs(int* k)
     k[11] = DL_LD(s_vpgen_on);        k[12] = (int)(u8)s_mods.dump_dir[0];
     k[13] = DL_LD(s_vc_want);         k[14] = DL_LD(s_ic_want);    k[15] = DL_LD(s_bmerge_on);
     k[16] = (int)__atomic_load_n(&g_gcm_xlate_gen, __ATOMIC_ACQUIRE);
-    k[17] = s_guest_reader != NULL;   k[18] = rsx_wt_mode();       k[19] = DL_LD(s_tmemo_on);
+    k[17] = s_guest_reader != NULL;   k[18] = rsx_wt_mode_fast();       k[19] = DL_LD(s_tmemo_on);
 #undef DL_LD
 }
 
@@ -349,6 +366,28 @@ static int dl_prog_same(void)
     if (!fp) return rsx_dsp_reg(&g.rsx, 0x08E4) == 0;   /* unreadable then may be readable now */
     const u8* uc = eng_guest_ptr(NULL, fp->loc, fp->off, fp->size);
     return uc && !memcmp(fp->bytes, uc, fp->size);
+}
+
+/* (S2) PS3RECOMP_ENG_PROGFAST (rsx_draw_engine.c, eng_progfast_on): the programs register changed, yet the transform
+ * program is the last draw's and the new fragment program holds the last draw's instruction blocks with other inline
+ * constants: the last draw's memo entry moves to the new address with the new payloads, and is this draw's. */
+static u64 s_pfn[4];                      /* retargets, tried, no entry / branch / transform program, blocks differ */
+static int dl_prog_retarget(void)
+{
+    s_pfn[1]++;
+    eng_fp_memo* m = (eng_fp_memo*)s_dl.fp;
+    if (!m || !m->kp_ok || !m->size || g.rsx.vp_gen != s_dl.vp_gen || rsx_dsp_vp_start(&g.rsx) != s_dl.vp_start ||
+        s_fp_kpatch > 0 || !rsx_dsp_reg(&g.rsx, 0x08E4)) { s_pfn[2]++; return 0; }
+    u32 loc = 0;
+    const u32 off = rsx_dsp_fragment_program(&g.rsx, &loc);
+    const u8* uc = eng_guest_ptr(NULL, loc, off, m->size);
+    if (!uc || !eng_fp_kp_refresh(m, uc)) { s_pfn[3]++; return 0; }
+    const u32 i = (u32)(m - s_fp_memo);
+    m->loc = loc; m->off = off;
+    m->used = ++s_memo_clock;
+    if (i < ENG_FP_MEMO_MAX) { s_fp_key[i] = ((u64)loc << 32) | off; s_fp_use[i] = m->used; }
+    s_pfn[0]++;
+    return 1;
 }
 
 /* The last draw's vertex and index work holds for this draw: same packets,
@@ -369,10 +408,17 @@ static int dl_consts_ok(u32 prim)
         e->content != e->wt_content || e->content != d->ic_content || e->lo != d->lo || e->span != d->span ||
         e->n_src != d->n_src || e->n_draw != d->n_draw)
         return 0;
+    u32 bg = 0;   /* (wtblk) as eng_ic_probe: the run's block generations, read before the query */
+    if (d->n_idx == 1u && eng_wtblk_on()) {
+        bg = rsx_wt_blk_sum(d->runs[0], (size_t)dc.idx[0].count * d->esz);
+        if (bg && bg == e->wt_bg && d->runs[0] == e->wt_bgp) { s_wtb[2]++; return eng_pair_try(e, d->psig, &s_dl.layout) == d->pv; }
+        s_wtb[3]++;
+    }
     u64 st = 0;
     for (u32 b = 0; b < d->n_idx; b++)
         if (!rsx_wt_query(d->runs[b], (size_t)dc.idx[b].count * d->esz, &st)) return 0;
     if (st != e->wt_stamp) return 0;
+    if (bg) { ((eng_ic_entry*)e)->wt_bg = bg; ((eng_ic_entry*)e)->wt_bgp = d->runs[0]; }
     return eng_pair_try(e, d->psig, &s_dl.layout) == d->pv;
 }
 
@@ -385,12 +431,201 @@ static void dl_count(u32 use, int why)
     for (u32 i = 0; i < 6u; i++) if (use & (1u << i)) s_dlc.used[i]++;
 }
 
+/* ---- (pcr) PS3_PC_RENDER bit 2: material objects ------------------------------------------------------------
+ * A PC engine builds a material's state once -- programs and vertex layout, texture bindings and samplers,
+ * pipeline -- and every later draw of that material binds it. The delta engine reuses only the PREVIOUS draw's
+ * state, so a draw that switches material (11% of the draws, ~1.8 us each: the texture units, the descriptor-set
+ * lookup, the pipeline lookup) or programs (3%, ~4.7 us: the layout too) rebuilt it from the registers although
+ * that very material was drawn a few draws before.
+ *
+ * Here every draw that rebuilt any of those parts leaves its finished state as a material object, keyed by the
+ * values of every register those parts read (programs, texture units, pipeline-only state, render state, the
+ * surface: s_dl_rg's PROG | TEX | PIPE | RS | SURF groups) and valid under exactly what the delta engine's own
+ * reuse rests on: the same frame (the textures' per-frame content checks), no engine event since (clears,
+ * write-backs, presents), the same target / depth / texture tables, the same live switches, and the program
+ * memo entries still the same programs (the transform program's start and hash with no vertex-program upload
+ * since; the fragment program's address, structural hash and guest bytes). A later draw with the same register
+ * values takes the object as if it were the previous draw's state.
+ *
+ * Kind 1: the programs were the previous draw's already (a texture switch): the object adds textures and the
+ * pipeline, and the draw keeps the short texture tail (S1 texfast). Kind 2: the programs come from the object
+ * too: the whole tail binds everything; no vertex reuse from the previous draw (its layout may differ).
+ * PS3RECOMP_ENG_DELTA_VERIFY=1 checks every hit: the whole way runs and is compared with the object's state. */
+#define MO_N 4096u
+typedef struct {
+    u64 key;                              /* 0: empty */
+    u32 frame, ev, surf_gen, zgen, tex_tgen, vp_gen, icon_gen, vp_start;
+    int kn[DL_KNOBS];
+    const eng_vp_memo* vp; const eng_fp_memo* fp;
+    u64 vp_hash, fp_struct; u32 fp_loc, fp_off, fp_size, vp_instrs;
+    rsx_vertex_layout_plan layout;
+    int vpc_full; u32 vpc_lo, vpc_n;
+    u32 textures[RSX_BE_MAX_TEXTURES]; rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES]; u32 tex_mask;
+    u32 vtextures[RSX_BE_MAX_VERTEX_TEXTURES]; rsx_be_sampler_desc vsamplers[RSX_BE_MAX_VERTEX_TEXTURES]; u32 vtex_mask;
+    u32 pipeline, fbf_applied; int pipe_fixed; const rsx_fp_constant_block* fp_constants;
+} dl_mo;
+static dl_mo* s_mo;                       /* MO_N entries, 2-way (allocated at the first use) */
+static u16 s_mo_regs[DL_NREG];            /* the registers the key covers (register index) */
+static u32 s_mo_nregs;
+static u64 s_mo_key;                      /* this draw's key (dl_begin) for dl_end's store; 0: none */
+static int s_mo_hit;                      /* this draw took an object: 1 textures + pipeline, 2 programs too */
+static u32 s_mo_prev_pipe, s_mo_prev_vtex;   /* the previous draw's pipeline / vertex-texture mask (texfast) */
+/* lookups, kind-1 hits, kind-2 hits, empty, stale (validity), programs moved, stores, store refused */
+static u64 s_mon[8];
+extern int g_pcr_in_list;   /* rsx_draw_engine.c: a native list's draws run now */
+/* bit 2: everywhere (with native lists it lost Cole's body); bit 16: only the game's own draws (FIFO / ring), never a
+ * native list's draws -- what the ~460 draws a frame outside the lists rebuilt each time (layout, texture units,
+ * pipeline) is taken from an earlier draw of the same material */
+static inline int dl_mo_on(void) { const int m = rsx_pcr_mask(); return (m & 2) || ((m & 16) && !g_pcr_in_list); }
+static void dl_mo_init(void);
+static void dl_mo_ensure(void) { static int done; if (!done) { done = 1; dl_mo_init(); } }
+static void dl_mo_init(void)
+{
+    s_mo_nregs = 0;
+    const u8 want = DLG_PROG | DLG_TEX | DLG_PIPE | DLG_RS | DLG_SURF;
+    for (u32 i = 0; i < DL_NREG; i++) if (s_dl_rg[i] & want) s_mo_regs[s_mo_nregs++] = (u16)i;
+    s_mo = (dl_mo*)calloc(MO_N, sizeof(dl_mo));
+    fprintf(stderr, "[pcr] material objects: %s (%u entries, %.1f MB, key over %u registers)\n", s_mo ? "on" : "NO MEMORY: off",
+            MO_N, MO_N * (double)sizeof(dl_mo) / 1e6, s_mo_nregs);
+}
+static u64 dl_mo_keyof(void)
+{
+    const u32* R = g.rsx.regs;
+    u64 a = 0x8C3F2A7B51D4E691ull, b = 0x2E1B9A7C4F3D5E6Bull;
+    u32 i = 0;
+    for (; i + 2u <= s_mo_nregs; i += 2u) {
+        a = (a ^ R[s_mo_regs[i]]) * 0x9FB21C651E98DF25ull; a ^= a >> 31;
+        b = (b ^ R[s_mo_regs[i + 1u]]) * 0xD6E8FEB86659FD93ull; b ^= b >> 29;
+    }
+    if (i < s_mo_nregs) { a = (a ^ R[s_mo_regs[i]]) * 0x9FB21C651E98DF25ull; a ^= a >> 31; }
+    const u64 k = eng_vc_mix(a, b ^ rsx_dsp_vp_start(&g.rsx));
+    return k ? k : 1u;
+}
+/* The fragment program the registers name now is still the object's (as dl_prog_same checks the previous draw's). */
+static int dl_mo_progs_ok(const dl_mo* m)
+{
+    if (m->vp) {
+        if (m->vp->instrs != m->vp_instrs || m->vp->hash != m->vp_hash || m->vp->start != m->vp_start) return 0;
+    }
+    if (!m->fp) return !m->vp || rsx_dsp_reg(&g.rsx, 0x08E4) == 0;
+    const eng_fp_memo* fp = m->fp;
+    if (fp->size != m->fp_size || fp->structural != m->fp_struct || fp->loc != m->fp_loc || fp->off != m->fp_off) return 0;
+    u32 loc = 0;
+    const u32 off = rsx_dsp_fragment_program(&g.rsx, &loc);
+    if (off != fp->off || loc != fp->loc) return 0;
+    const u8* uc = eng_guest_ptr(NULL, fp->loc, fp->off, fp->size);
+    return uc && !memcmp(fp->bytes, uc, fp->size);
+}
+/* dl_begin: take an object for the parts the previous draw could not give. */
+static void dl_mo_take(u32* use)
+{
+    if (!s_mo) return;
+    s_mon[0]++;
+    const u64 key = s_mo_key;
+    dl_mo* w = &s_mo[(u32)(key ^ (key >> 29)) & (MO_N - 2u)];
+    dl_mo* m = w[0].key == key ? &w[0] : w[1].key == key ? &w[1] : NULL;
+    if (!m) { s_mon[3]++; return; }
+    if (m->frame != g.frames || m->ev != s_dl_ev || m->surf_gen != s_surf_gen || m->zgen != s_dl_zgen ||
+        m->tex_tgen != s_tex_tgen || m->icon_gen != s_icon_gen || m->vp_gen != g.rsx.vp_gen ||
+        m->vp_start != rsx_dsp_vp_start(&g.rsx) || memcmp(m->kn, s_dl.kn_now, sizeof m->kn)) { s_mon[4]++; return; }
+    const int prog_prev = (*use & DL_PROG) != 0;
+    if (prog_prev) {   /* kind 1: the object must have been made with these very programs */
+        if (m->vp != s_dl.vp || m->fp != s_dl.fp || m->layout.mask != s_dl.layout.mask ||
+            m->layout.stride != s_dl.layout.stride || m->layout.count != s_dl.layout.count) { s_mon[5]++; return; }
+    } else if (!dl_mo_progs_ok(m)) { s_mon[5]++; return; }
+    s_mo_prev_pipe = s_dl.pipeline; s_mo_prev_vtex = s_dl.vtex_mask;
+    if (!prog_prev) {
+        s_dl.vp = m->vp; s_dl.fp = m->fp; s_dl.layout = m->layout;
+        s_dl.vpc_full = m->vpc_full; s_dl.vpc_lo = m->vpc_lo; s_dl.vpc_n = m->vpc_n;
+    }
+    memcpy(s_dl.textures, m->textures, sizeof s_dl.textures);
+    memcpy(s_dl.samplers, m->samplers, sizeof s_dl.samplers);
+    s_dl.tex_mask = m->tex_mask;
+    memcpy(s_dl.vtextures, m->vtextures, sizeof s_dl.vtextures);
+    memcpy(s_dl.vsamplers, m->vsamplers, sizeof s_dl.vsamplers);
+    s_dl.vtex_mask = m->vtex_mask;
+    s_dl.tex_ok = 1;
+    s_dl.pipeline = m->pipeline; s_dl.pipe_fixed = m->pipe_fixed;
+    s_dl.fbf_applied = m->fbf_applied; s_dl.fp_constants = m->fp_constants;
+    *use |= DL_PROG | DL_TEX | DL_PIPE;
+    s_mo_hit = prog_prev ? 1 : 2;
+    s_mon[prog_prev ? 1 : 2]++;
+}
+/* dl_end: this draw's finished state, as an object for later draws of the same material. */
+static void dl_mo_store(void)
+{
+    if (!s_mo || !s_mo_key || s_mo_hit) return;
+    if (!s_dl.tex_ok || !s_dl.pipeline) { s_mon[7]++; return; }
+    const u64 key = s_mo_key;
+    dl_mo* w = &s_mo[(u32)(key ^ (key >> 29)) & (MO_N - 2u)];
+    dl_mo* m = w[0].key == key ? &w[0] : w[1].key == key ? &w[1]
+             : (w[0].key == 0 || w[0].frame != g.frames) ? &w[0] : (w[1].key == 0 || w[1].frame != g.frames) ? &w[1]
+             : (w[0].frame <= w[1].frame ? &w[0] : &w[1]);
+    m->key = key;
+    m->frame = g.frames; m->ev = s_dl_ev; m->surf_gen = s_surf_gen; m->zgen = s_dl_zgen; m->tex_tgen = s_tex_tgen;
+    m->icon_gen = s_icon_gen; m->vp_gen = g.rsx.vp_gen; m->vp_start = rsx_dsp_vp_start(&g.rsx);
+    memcpy(m->kn, s_dl.kn, sizeof m->kn);
+    m->vp = s_dl.vp; m->fp = s_dl.fp;
+    m->vp_hash = s_dl.vp ? s_dl.vp->hash : 0; m->vp_instrs = s_dl.vp ? s_dl.vp->instrs : 0;
+    m->fp_struct = s_dl.fp ? s_dl.fp->structural : 0; m->fp_loc = s_dl.fp ? s_dl.fp->loc : 0;
+    m->fp_off = s_dl.fp ? s_dl.fp->off : 0; m->fp_size = s_dl.fp ? s_dl.fp->size : 0;
+    m->layout = s_dl.layout; m->vpc_full = s_dl.vpc_full; m->vpc_lo = s_dl.vpc_lo; m->vpc_n = s_dl.vpc_n;
+    memcpy(m->textures, s_dl.textures, sizeof m->textures);
+    memcpy(m->samplers, s_dl.samplers, sizeof m->samplers);
+    m->tex_mask = s_dl.tex_mask;
+    memcpy(m->vtextures, s_dl.vtextures, sizeof m->vtextures);
+    memcpy(m->vsamplers, s_dl.vsamplers, sizeof m->vsamplers);
+    m->vtex_mask = s_dl.vtex_mask;
+    m->pipeline = s_dl.pipeline; m->pipe_fixed = s_dl.pipe_fixed;
+    m->fbf_applied = s_dl.fbf_applied; m->fp_constants = s_dl.fp_constants;
+    s_mon[6]++;
+}
+/* The [pcr] material-object line, every 600 frames (eng_present). */
+static void dl_mo_report(void)
+{
+    if (!s_mo || g.frames % 600u) return;
+    static u64 p[8];
+    const double f = 600.0;
+    const double lk = (double)(s_mon[0] - p[0]);
+    fprintf(stderr, "[pcr] material objects 600 frames (frame %u), per frame: lookups %.0f -> taken %.0f (%.1f%%: "
+            "textures+pipeline %.0f, programs too %.0f) | missed: none %.0f, stale %.0f, programs moved %.0f | "
+            "stored %.0f, refused %.0f\n", g.frames, lk / f,
+            (double)(s_mon[1] - p[1] + s_mon[2] - p[2]) / f, lk ? 100.0 * (double)(s_mon[1] - p[1] + s_mon[2] - p[2]) / lk : 0.0,
+            (double)(s_mon[1] - p[1]) / f, (double)(s_mon[2] - p[2]) / f, (double)(s_mon[3] - p[3]) / f,
+            (double)(s_mon[4] - p[4]) / f, (double)(s_mon[5] - p[5]) / f, (double)(s_mon[6] - p[6]) / f,
+            (double)(s_mon[7] - p[7]) / f);
+    memcpy(p, s_mon, sizeof p);
+}
+
 /* At the start of a draw: the parts it may take from the previous draw. In
  * verify mode none is taken (*chk says which to compare instead). */
 static u32 dl_begin(u32 prim, u32* chk)
 {
-    s_dl.acc |= dl_scan();
+    /* (S3) the walker's mask for a draw from the ring; else the diff here (back from the walker's mask: the
+     * snapshot is taken again and the draw goes the whole way) */
+    if (g_rsx_split_wend && !s_dl_verify && !s_dl_cost && rsx_split_wmask_on()) {
+        s_dl.acc |= g_rsx_split_wmask;
+        if (__builtin_expect(g_rsx_wm_verify != 0, 0) && s_dl_wm) {   /* the diff here must be inside the walker's mask */
+            const u32 sg = dl_scan();
+            s_dlwm[0]++;
+            if (sg & ~g_rsx_split_wmask) {
+                static u32 nv;
+                s_dlwm[1]++;
+                if (nv++ < 64u || !(nv & 1023u))
+                    fprintf(stderr, "[walker-mask-verify] #%u frame %u: the draw's diff has groups 0x%02X, the walker's mask 0x%02X\n",
+                            nv, g.frames, sg, g_rsx_split_wmask);
+            }
+        } else if (g_rsx_wm_verify) dl_scan();   /* the snapshot kept up */
+        s_dl_wm = 1;
+    } else if (s_dl_wm) {
+        memcpy(s_dl_snap, g.rsx.regs, sizeof s_dl_snap);
+        memset(s_dl_dirty, 0, sizeof s_dl_dirty);
+        s_dl.valid = 0;
+        s_dl_wm = 0;
+    } else s_dl.acc |= dl_scan();
+    g_rsx_split_wmask = 0;
     dl_knobs(s_dl.kn_now);
+    s_mo_hit = 0; s_mo_key = 0;           /* (pcr) material objects: this draw's */
     const int was = s_dl.valid;
     s_dl.valid = 0;                       /* until this draw completes */
     int why = -1;
@@ -406,15 +641,29 @@ static u32 dl_begin(u32 prim, u32* chk)
         use = DL_SURF;
         if (!(s_dl.acc & DLG_RS)) use |= DL_RS;
         if (!(s_dl.acc & DLG_PROG) && dl_prog_same()) use |= DL_PROG;
+        else if (eng_progfast_on() && dl_prog_retarget()) use |= DL_PROG;   /* (S2) moved or patched in place */
         if ((use & DL_PROG) && s_dl.tex_ok && !(s_dl.acc & DLG_TEX) &&
             s_dl.tex_gen == g_rsx_dsp_tex_gen && s_dl.misc_gen == g_rsx_dsp_misc_gen &&
             s_dl.tex_tgen == s_tex_tgen && s_dl.icon_gen == s_icon_gen)
             use |= DL_TEX;
         if ((use & (DL_PROG | DL_RS | DL_TEX)) == (DL_PROG | DL_RS | DL_TEX) && !(s_dl.acc & DLG_PIPE))
             use |= DL_PIPE;
-        if ((use & DL_PIPE) && !(s_dl.acc & (DLG_VTX | DLG_IDX)) && dl_consts_ok(prim))
+        /* (pcr) PS3_PC_RENDER bit 2: what the previous draw could not give, from a material object */
+        if (dl_mo_on() && (use & (DL_PROG | DL_TEX | DL_PIPE)) != (DL_PROG | DL_TEX | DL_PIPE)) {
+            dl_mo_ensure();
+            s_mo_key = dl_mo_keyof();
+            dl_mo_take(&use);
+        }
+        /* not after a kind-2 object: the layout the previous draw's vertices were found with may differ */
+        if ((use & DL_PIPE) && s_mo_hit != 2 && !(s_dl.acc & (DLG_VTX | DLG_IDX)) && dl_consts_ok(prim))
             use |= DL_CONSTS;
-    }
+    } else if (dl_mo_on() && (why == DLW_SURF || why == DLW_INVALID)) {
+        /* (pcr) a pass change (or no previous draw): its materials may still be objects from earlier this frame;
+         * the surface, render state and vertices are made the whole way */
+        dl_mo_ensure();
+        s_mo_key = dl_mo_keyof();
+        dl_mo_take(&use);
+    } else if (dl_mo_on() && s_mo) s_mo_key = dl_mo_keyof();   /* the whole way: left as an object at dl_end */
     if (s_dl_stats) {
         dl_count(use, why);
         s_dl_path = why >= 0 ? DLP_WHOLE
@@ -441,7 +690,7 @@ static void dl_end(void)
     s_dl.frame = g.frames; s_dl.ev = s_dl_ev;
     s_dl.surf_gen = s_surf_gen; s_dl.zgen = s_dl_zgen;
     s_dl.tex_tgen = s_tex_tgen; s_dl.tex_gen = g_rsx_dsp_tex_gen; s_dl.misc_gen = g_rsx_dsp_misc_gen;
-    s_dl.vp_gen = g.rsx.vp_gen; s_dl.icon_gen = s_icon_gen;
+    s_dl.vp_gen = g.rsx.vp_gen; s_dl.icon_gen = s_icon_gen; s_dl.vp_start = rsx_dsp_vp_start(&g.rsx);
     memcpy(s_dl.kn, s_dl.kn_now, sizeof s_dl.kn);
     /* (fastdraw) nothing writes a register within a draw: these are the
      * values its scissor, stencil reference and depth bias were made from */
@@ -450,6 +699,7 @@ static void dl_end(void)
     s_dl.dyn[4] = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_SCALE);  s_dl.dyn[5] = rsx_dsp_reg(&g.rsx, M_POLY_OFFSET_BIAS);
     s_dl.dyn_poly = __atomic_load_n(&s_poly_offset, __ATOMIC_RELAXED);
     s_dl.dyn_clamp = __atomic_load_n(&s_depth_clamp, __ATOMIC_RELAXED);
+    dl_mo_store();   /* (pcr) PS3_PC_RENDER bit 2: a draw that built its material leaves it as an object */
 }
 
 /* ---- verify ---------------------------------------------------------------- */
@@ -551,6 +801,9 @@ static void dl_tex_note(const u32* textures, const rsx_be_sampler_desc* samplers
     memcpy(s_dl.vsamplers, vsamplers, sizeof s_dl.vsamplers);
     s_dl.vtex_mask = vtex_mask;
     s_dl.tex_ok = !s_tex_volatile && !s_dbz.unit && !s_fbf.cand && !s_mods.dump_dir[0] && vtex_all;
+    s_dl.zsnap_ok = !s_dl.tex_ok && s_tex_volatile && !s_tex_vol_other && s_zsn.n && !s_dbz.unit && !s_fbf.cand &&
+                    !s_mods.dump_dir[0] && vtex_all;   /* (M3) */
+    s_dl.zsn = s_zsn;
 }
 static void dl_tex_take(u32* textures, rsx_be_sampler_desc* samplers, u32* tex_mask)
 {
@@ -584,7 +837,8 @@ static void dl_consts_take(void)
     eng_vc_entry* pv = d->pv;
     const u32 base_index = eng_idx_base();   /* (minimap2) the packets' (dl_consts_ok: one, the last draw's) */
     s_ic_cur = e; s_ic_hit = 1; s_ic_ranged = 0; s_ic_cur_content = e->wt_content;
-    ENG_CACHE_PREDICT(s_ic, s_ic_prev, e);
+    if (eng_pred2_on()) { eng_ic_link(e); eng_ic_pred_way(e, s_pair_way); }   /* (drawfast) */
+    else ENG_CACHE_PREDICT(s_ic, s_ic_prev, e);
     ds_ic_wt_clean++;
     dc.n_refs = e->span; dc.n_source_refs = e->n_src; dc.refs_remapped = 1; dc.n_cuts = 0;
     dc.layout = s_dl.layout;
@@ -759,6 +1013,29 @@ static void dl_frame_report_ex(int final)
     }
     memset(s_dlx_pm, 0, sizeof s_dlx_pm); memset(s_dlx_pn, 0, sizeof s_dlx_pn);
     memset(g_eng_bset, 0, sizeof g_eng_bset); memset(g_eng_bsetn, 0, sizeof g_eng_bsetn); memset(g_eng_bsamp, 0, sizeof g_eng_bsamp);
+    if (s_pred2n[0]) {   /* (drawfast) PS3RECOMP_ENG_PREDICT2 */
+        const double q = 100.0 / (double)s_pred2n[0];
+        char pl[300];
+        int c = snprintf(pl, sizeof pl, "[drawfast] index-cache probes %llu: the predicted entry taken %.1f%% (one-successor guess"
+                         " right %.1f%%), way-specific guess used %.1f%%\n", (unsigned long long)s_pred2n[0],
+                         s_pred2n[1] * q, s_pred2n[2] * q, s_pred2n[3] * q);
+        rsx_log_line(pl, c, (int)sizeof pl);
+    }
+    memset(s_pred2n, 0, sizeof s_pred2n);
+    if (s_pfn[1]) {   /* (S2) PS3RECOMP_ENG_PROGFAST */
+        char pl[240];
+        const int c = snprintf(pl, sizeof pl, "[progfast] program changes tried %llu: entry moved/refreshed %llu, no entry or other"
+                               " transform program %llu, other instructions %llu\n", (unsigned long long)s_pfn[1],
+                               (unsigned long long)s_pfn[0], (unsigned long long)s_pfn[2], (unsigned long long)s_pfn[3]);
+        rsx_log_line(pl, c, (int)sizeof pl);
+    }
+    memset(s_pfn, 0, sizeof s_pfn);
+    if (s_dlwm[0]) {   /* (S3) PS3RECOMP_RSX_WALKER_MASK_VERIFY */
+        char wl[160];
+        const int c = snprintf(wl, sizeof wl, "[walker-mask] verify: %llu draws checked, %llu with a group the walker's mask lacks\n",
+                               (unsigned long long)s_dlwm[0], (unsigned long long)s_dlwm[1]);
+        rsx_log_line(wl, c, (int)sizeof wl);
+    }
     fd_report();   /* (fastdraw) the [fastdraw] line (rsx_draw_fast.inc) */
     memset(g_eng_bst, 0, sizeof g_eng_bst);
     const u32 f0 = g.frames;

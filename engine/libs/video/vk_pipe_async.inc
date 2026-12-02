@@ -49,7 +49,8 @@
  *       were first seen, at below-normal priority; a draw then finds its
  *       variant ready and only takes it. The .spv files they read stay in
  *       memory so the engine's own translations of those shaders do not go to
- *       the disk either. A recipe not used for 32 runs is dropped.
+ *       the disk either. A recipe no run asked for in PS3RECOMP_VK_PIPE_KEEP_DAYS
+ *       (30) days is dropped.
  *       PS3RECOMP_VK_PIPE_RECIPES=0: neither recorded nor read.
  *   PS3RECOMP_VK_PIPE_THREADS=<n>  workers (default: logical CPUs / 4, 1..4).
  *
@@ -73,6 +74,7 @@
  */
 
 /* ---- platform ---- */
+#include <time.h>                       /* (shader064) time(): the recipes' age in days */
 #ifdef _WIN32
 static SRWLOCK            s_pa_mx = SRWLOCK_INIT;         /* queue, pipeline job state, commits */
 static CONDITION_VARIABLE s_pa_cv = CONDITION_VARIABLE_INIT;
@@ -147,16 +149,37 @@ static struct {
 
 /* ---- recipes and the prewarm ---- */
 #define VK_PW_MAGIC     "PS3RVKRC"
-#define VK_PW_VERSION   1u
+#define VK_PW_VERSION   3u
 #define VK_PW_HEADER    48u
-#define VK_PW_KEEP_RUNS 32u
+#define VK_PW_CTX_VERSION 1u          /* what vk_pw_ctx mixes in: the format version 1 had (keep it) */
+#define VK_PW_REC_V1    208u            /* a version-1 record: up to and with ctx */
+/* (shader064) Recipes age by days, not by runs. Version 1 dropped a recipe not
+ * asked for in 32 runs -- and every short scripted run counts as one: the
+ * developer cache went from 3865 recipes (run 213) to 427 (run 943) while the
+ * places they were for were still in the game. PS3RECOMP_VK_PIPE_KEEP_DAYS=<n>
+ * (default 30; 0 = keep every recipe): a recipe is dropped when no run asked
+ * for it for n days. A recipe with VK_PW_F_KEEP (one merged in by
+ * tools/recipes_merge.py) is never dropped. */
+#define VK_PW_KEEP_DAYS 30u
+#define VK_PW_F_KEEP    1u
 typedef struct {
     vk_sc_key vs, fs;               /* the .spv files of the two modules (fs_neg's for neg) */
     rsx_be_render_state rs;
     u32 nslots, stride, rt_count, sblend, fbf_in, topo, vk_idx, neg;
     u32 last_run;                   /* the run that last asked for it                 */
     u64 ctx;                        /* vk_pw_ctx() when it was recorded               */
+    /* -- version 2 (fields only ever appended: an older record is its prefix) -- */
+    u32 last_day;                   /* days since 1970 (UTC) of the last run that asked for it */
+    u32 flags;                      /* VK_PW_F_*                                      */
+    /* -- version 3: the guest programs the two modules were translated from (the engine's VP hash and the
+     *    FP's structural hash, inline constants out; 0 = not known, a v1/v2 record or a fixed-function
+     *    draw). Not part of the recipe's identity (vk_pw_hash): a recipe names the same pipeline with or
+     *    without them. They make recipes comparable across translator versions (tools/recipes_merge.py)
+     *    and name the game's programs a shader harvest would need -- hashes only, no shader text. */
+    u64 gvp, gfp;
 } vk_pw_rec;                        /* the file's record, as is (its size is in the header) */
+static u32 s_pw_keep_days = VK_PW_KEEP_DAYS;
+static u32 vk_pw_today(void) { const time_t t = time(NULL); return t > 0 ? (u32)(t / 86400) : 1u; }
 /* a recipe the prewarm builds: 0 queued, 1 being built, 2 ready, 3 failed or
  * its shaders are gone, 4 claimed by a draw (built there), 5 taken by a draw */
 enum { VK_PW_QUEUED = 0, VK_PW_BUILDING, VK_PW_READY, VK_PW_FAILED, VK_PW_CLAIMED, VK_PW_TAKEN };
@@ -179,6 +202,7 @@ static struct {
     vk_pw_mod* mods; u32 modcap;
     u64        t0, t1;
     unsigned long long built, failed, missing, built_ns;
+    unsigned long long claimed;     /* (shader064) queued recipes a draw needed first (built for it) */
     volatile int saving;
 } s_pw;
 
@@ -188,7 +212,9 @@ static u64 vk_pw_mix(u64 h, const void* d, size_t n) { return vk_fnv1a64(d, n, h
 static u64 vk_pw_ctx(void)
 {
     u64 h = VK_SC_SEED_A;
-    const u32 v[8] = { VK_PW_VERSION, (u32)s_vk_indep_blend, (u32)vk_mrt_mode(), (u32)s_vk.depth_format,
+    /* (shader064) VK_PW_CTX_VERSION, not the file format's VK_PW_VERSION: a format change (v2 ages, v3 guest
+     * hashes) must not make every recipe already on disk another context, never prewarmed again */
+    const u32 v[8] = { VK_PW_CTX_VERSION, (u32)s_vk_indep_blend, (u32)vk_mrt_mode(), (u32)s_vk.depth_format,
                        (u32)s_ropt.fbf_in, s_ropt.pl ? 1u : 0u, (u32)s_vk_depth_clamp_ok, (u32)sizeof(rsx_be_render_state) };
     h = vk_pw_mix(h, VK_SC_VERSION, strlen(VK_SC_VERSION));
     h = vk_pw_mix(h, v, sizeof v);
@@ -218,7 +244,7 @@ static u64 vk_pw_hash(const vk_pw_rec* r)
 static int vk_pw_from(const vk_eng_pipe* P, u32 t, u32 k, int neg, vk_pw_rec* r)
 {
     const u8 need = (u8)(1u | (neg ? 4u : 2u));
-    if ((P->key_ok & need) != need) return 0;
+    if ((P->key_ok & need) != need || P->skin) return 0;   /* (m4) a skinning twin: no recipe (its layout) */
     memset(r, 0, sizeof *r);
     r->vs = P->key[0];
     r->fs = P->key[neg ? 2 : 1];
@@ -227,6 +253,7 @@ static int vk_pw_from(const vk_eng_pipe* P, u32 t, u32 k, int neg, vk_pw_rec* r)
     r->sblend = P->sblend; r->fbf_in = P->fbf_in;
     r->topo = t; r->vk_idx = k; r->neg = neg ? 1u : 0u;
     r->ctx = s_pw.ctx;
+    r->gvp = P->gvp; r->gfp = P->gfp;
     return 1;
 }
 
@@ -260,6 +287,8 @@ static void vk_pw_add_locked(const vk_pw_rec* r, u64 h, int fresh)
     if (*slot) {
         vk_pw_rec* o = &s_pw.rec[*slot - 1u];
         if (fresh && o->last_run != s_pw.run) { o->last_run = s_pw.run; s_pw.dirty = 1; }
+        if (fresh) { const u32 d = vk_pw_today(); if (o->last_day != d) { o->last_day = d; s_pw.dirty = 1; } }
+        if (fresh && !o->gfp && r->gfp) { o->gvp = r->gvp; o->gfp = r->gfp; s_pw.dirty = 1; }   /* a v1/v2 record learns them */
         return;
     }
     if (s_pw.nrec == s_pw.caprec) {
@@ -269,8 +298,10 @@ static void vk_pw_add_locked(const vk_pw_rec* r, u64 h, int fresh)
         s_pw.rec = nr; s_pw.caprec = ncap;
     }
     s_pw.rec[s_pw.nrec] = *r;
+    if (!s_pw.rec[s_pw.nrec].last_day) s_pw.rec[s_pw.nrec].last_day = vk_pw_today();  /* a v1 record: its clock starts now */
     if (fresh) {
         s_pw.rec[s_pw.nrec].last_run = s_pw.run;
+        s_pw.rec[s_pw.nrec].last_day = vk_pw_today();
         s_pw.dirty = 1;
         s_pw.last_new = ps3_ft_now();
     }
@@ -307,9 +338,12 @@ static void vk_pw_load(void)
         const u32 ver = vk_sc_le32(f + 8), rsz = vk_sc_le32(f + 12), ssz = vk_sc_le32(f + 16);
         const u32 n = vk_sc_le32(f + 20), run = vk_sc_le32(f + 24);
         u64 h; memcpy(&h, f + 32, sizeof h);
-        if (ver != VK_PW_VERSION || rsz != (u32)sizeof(vk_pw_rec) || ssz != (u32)sizeof(rsx_be_render_state))
+        /* (shader064) any version up to ours: a record is the prefix of ours (fields are only appended);
+         * what it lacks reads as 0 (last_day 0 = its clock starts at this run) */
+        if (ver < 1u || ver > VK_PW_VERSION || rsz < VK_PW_REC_V1 || rsz > (u32)sizeof(vk_pw_rec) || (rsz & 7u) ||
+            (ver == 1u && rsz != VK_PW_REC_V1) || ssz != (u32)sizeof(rsx_be_render_state))
             why = "another version";
-        else if ((size - VK_PW_HEADER) != (size_t)n * sizeof(vk_pw_rec) ||
+        else if ((size - VK_PW_HEADER) != (size_t)n * rsz ||
                  vk_sc_blob_hash(f + VK_PW_HEADER, size - VK_PW_HEADER) != h)
             why = "damaged";
         else {
@@ -317,18 +351,21 @@ static void vk_pw_load(void)
             vk_pw_lock();
             for (u32 i = 0; i < n; i++) {
                 vk_pw_rec r;
-                memcpy(&r, f + VK_PW_HEADER + (size_t)i * sizeof r, sizeof r);
+                memset(&r, 0, sizeof r);
+                memcpy(&r, f + VK_PW_HEADER + (size_t)i * rsz, rsz);
                 vk_pw_add_locked(&r, vk_pw_hash(&r), 0);  /* not used by this run yet */
             }
+            if (ver < VK_PW_VERSION) s_pw.dirty = 1;      /* written back in this version at the next save */
             vk_pw_unlock();
         }
     }
     free(f);
     if (why) VK_LOG("pipelines: recipes %s (%s)\n", why, path);
-    else     VK_LOG("pipelines: %u recipes from %s (run %u)\n", s_pw.nrec, path, s_pw.run);
+    else     VK_LOG("pipelines: %u recipes from %s (run %u; kept %u days after their last use, "
+                    "PS3RECOMP_VK_PIPE_KEEP_DAYS)\n", s_pw.nrec, path, s_pw.run, s_pw_keep_days);
 }
 
-/* The recipes used in the last VK_PW_KEEP_RUNS runs, through a temporary file. */
+/* The recipes used in the last s_pw_keep_days days (and the kept ones), through a temporary file. */
 static void vk_pw_save(void)
 {
     if (!s_pa.recipes || !s_sc.on || !s_pw.dirty) return;
@@ -341,9 +378,13 @@ static void vk_pw_save(void)
     u8* buf = s_pw.dirty && s_pw.nrec ? (u8*)malloc((size_t)s_pw.nrec * sizeof(vk_pw_rec)) : NULL;
     u32 n = 0;
     if (buf) {
-        for (u32 i = 0; i < s_pw.nrec; i++)
-            if (s_pw.run - s_pw.rec[i].last_run < VK_PW_KEEP_RUNS)
-                memcpy(buf + (size_t)n++ * sizeof(vk_pw_rec), &s_pw.rec[i], sizeof(vk_pw_rec));
+        const u32 today = vk_pw_today();
+        for (u32 i = 0; i < s_pw.nrec; i++) {
+            const vk_pw_rec* q = &s_pw.rec[i];
+            if (!s_pw_keep_days || (q->flags & VK_PW_F_KEEP) || today < q->last_day ||
+                today - q->last_day < s_pw_keep_days)
+                memcpy(buf + (size_t)n++ * sizeof(vk_pw_rec), q, sizeof(vk_pw_rec));
+        }
         s_pw.dirty = 0;
     }
     const u32 run = s_pw.run;
@@ -370,23 +411,11 @@ static void vk_pw_save(void)
     pthread_mutex_unlock(&s_pw_save_mx);
 #endif
 }
-#ifdef _WIN32
-static DWORD WINAPI vk_pw_save_thread(LPVOID u) { (void)u; vk_pw_save(); __atomic_store_n(&s_pw.saving, 0, __ATOMIC_RELEASE); return 0; }
-#else
-static void* vk_pw_save_thread(void* u) { (void)u; vk_pw_save(); __atomic_store_n(&s_pw.saving, 0, __ATOMIC_RELEASE); return NULL; }
-#endif
+/* On the cache's one saver thread (rsx_vulkan_backend.c vk_sv_post); none: inline. */
 static void vk_pw_save_async(void)
 {
-    if (__atomic_exchange_n(&s_pw.saving, 1, __ATOMIC_ACQ_REL)) return;
-#ifdef _WIN32
-    HANDLE h = CreateThread(NULL, 0, vk_pw_save_thread, NULL, 0, NULL);
-    if (h) { CloseHandle(h); return; }
-#else
-    pthread_t t;
-    if (pthread_create(&t, NULL, vk_pw_save_thread, NULL) == 0) { pthread_detach(t); return; }
-#endif
+    if (vk_sv_post(2, 0)) return;
     vk_pw_save();
-    __atomic_store_n(&s_pw.saving, 0, __ATOMIC_RELEASE);
 }
 
 static vk_pw_ent* vk_pw_find(u64 h)
@@ -398,7 +427,40 @@ static vk_pw_ent* vk_pw_find(u64 h)
     }
 }
 
-/* The map of what to prewarm: this context's recipes, in recorded order. */
+/* (shader064) The prewarm's order. A draw that may not be left out (full-screen passes, stencil marks,
+ * signed blend / framebuffer fetch: vk_pa_skippable_rs = 0) holds the whole picture when its pipeline
+ * is late, an object only pops in a frame late -- so those recipes go first, then every other one by
+ * the day it was last asked for, newest first (the places the player is in now), recorded order
+ * within a day. PS3RECOMP_VK_PIPE_PREWARM_ORDER=0: the recorded order, as before. */
+static int vk_pa_skippable_rs(const rsx_be_render_state* rs, int neg, u32 sblend, u32 fbf_in, u32 fbf_mask);
+typedef struct { u64 key; u32 pos, j; } vk_pw_ord;
+static int vk_pw_ord_cmp(const void* a, const void* b)
+{
+    const vk_pw_ord* x = (const vk_pw_ord*)a; const vk_pw_ord* y = (const vk_pw_ord*)b;
+    if (x->key != y->key) return x->key < y->key ? -1 : 1;
+    return x->pos < y->pos ? -1 : x->pos > y->pos;
+}
+static u32 s_pw_first;                  /* recipes ordered first (may not be left out) */
+static void vk_pw_order(void)
+{
+    const char* e = getenv("PS3RECOMP_VK_PIPE_PREWARM_ORDER");
+    if ((e && *e == '0') || s_pw.npw < 2u) return;
+    vk_pw_ord* o = (vk_pw_ord*)malloc((size_t)s_pw.npw * sizeof *o);
+    if (!o) return;
+    s_pw_first = 0;
+    for (u32 i = 0; i < s_pw.npw; i++) {
+        const vk_pw_rec* r = &s_pw.rec[s_pw.map[s_pw.order[i]].rec];
+        const int skip = vk_pa_skippable_rs(&r->rs, (int)r->neg, r->sblend, r->fbf_in, 0u);
+        s_pw_first += !skip;
+        o[i].key = ((u64)(skip ? 1u : 0u) << 32) | (u64)(0xFFFFFFFFu - r->last_day);
+        o[i].pos = i; o[i].j = s_pw.order[i];
+    }
+    qsort(o, s_pw.npw, sizeof *o, vk_pw_ord_cmp);
+    for (u32 i = 0; i < s_pw.npw; i++) s_pw.order[i] = o[i].j;
+    free(o);
+}
+
+/* The map of what to prewarm: this context's recipes, in vk_pw_order's order. */
 static void vk_pw_plan(void)
 {
     u32 n = 0;
@@ -426,6 +488,7 @@ static void vk_pw_plan(void)
         s_pw.map[j].h = h; s_pw.map[j].rec = i; s_pw.map[j].st = VK_PW_QUEUED;
         s_pw.order[s_pw.npw++] = j;
     }
+    vk_pw_order();
 }
 
 /* The prewarm's module for one .spv (read once, shared by its recipes); its
@@ -732,6 +795,8 @@ static void vk_pa_cfg_read(void)
       if (ms < 0) ms = 0;
       if (ms > 5000) ms = 5000;
       s_pa.hold_ns = s_pa.mode == 1 ? (u64)ms * 1000000ull : 0; }
+    e = getenv("PS3RECOMP_VK_PIPE_KEEP_DAYS");
+    if (e && *e) s_pw_keep_days = (u32)(atoi(e) < 0 ? 0 : atoi(e));
     e = getenv("PS3RECOMP_VK_PIPE_THREADS");
     u32 n = (e && *e) ? (u32)atoi(e) : vk_pa_cpus() / 4u;
     if (!(e && *e) && n > 4u) n = 4u;
@@ -747,6 +812,16 @@ static int vk_pa_xlate_on(void)
 }
 
 static void vk_pa_atexit(void);
+/* (shader064) vk_eng_init's end: the device, the guest layouts and every value vk_pw_ctx reads are up,
+ * the first engine pipeline (the title screen's) is still seconds away. PS3RECOMP_VK_PIPE_EARLY=0: the
+ * prewarm starts at that first pipeline, as before. vk_pa_start returns without starting when the
+ * guest programs are not on yet; the first pipeline then starts it. */
+void vk_pa_start_early(void)
+{
+    const char* e = getenv("PS3RECOMP_VK_PIPE_EARLY");
+    if (e && *e == '0') return;
+    vk_pa_start();
+}
 /* At the first engine pipeline (the device, layouts and render state are up). */
 static void vk_pa_start(void)
 {
@@ -790,9 +865,11 @@ static void vk_pa_start(void)
     }
     if (!s_pa.atexit_set) { s_pa.atexit_set = 1; atexit(vk_pa_atexit); }
     VK_LOG("pipelines: %d worker(s) (PS3RECOMP_VK_PIPE_THREADS); async %s (PS3RECOMP_VK_PIPE_ASYNC=%d, wait "
-           "budget %llu us/frame, translations %s); prewarm %s (%u recipes)\n",
+           "budget %llu us/frame, translations %s); prewarm %s (%u recipes, %u that may not be left out first; "
+           "started %.1f s after the caches opened)\n",
            s_pa.nrun, s_pa.mode ? "on" : "off", s_pa.mode, (unsigned long long)(s_pa.wait_ns / 1000u),
-           s_pa.xlate ? "on the workers" : "here", s_pa.prewarm ? "on" : "off", s_pw.npw);
+           s_pa.xlate ? "on the workers" : "here", s_pa.prewarm ? "on" : "off", s_pw.npw, s_pw_first,
+           s_sc_t_open ? (double)(s_pw.t0 - s_sc_t_open) / 1e9 : 0.0);
     VK_LOG("pipelines: objects that write stencil may be left out a frame: %s (PS3RECOMP_VK_PIPE_SKIP_STENCIL); "
            "blended draws without a depth test too: %s (PS3RECOMP_VK_PIPE_SKIP_BLEND); "
            "a frame missing a pass is held back for at most %llu ms (PS3RECOMP_VK_PIPE_HOLD_MS)\n",
@@ -802,9 +879,13 @@ static void vk_pa_start(void)
 /* Draws that can be left out a frame without leaving garbage behind. */
 static int vk_pa_skippable(const vk_eng_pipe* P, int neg)
 {
-    if (s_pa.mode < 1 || neg || P->sblend || P->fbf_in || P->fbf_mask) return 0;
+    return vk_pa_skippable_rs(&P->rs, neg, P->sblend, P->fbf_in, P->fbf_mask);
+}
+/* (shader064) the same test from the values a recipe keeps (vk_pw_plan's order) */
+static int vk_pa_skippable_rs(const rsx_be_render_state* rs, int neg, u32 sblend, u32 fbf_in, u32 fbf_mask)
+{
+    if (s_pa.mode < 1 || neg || sblend || fbf_in || fbf_mask) return 0;
     if (s_pa.mode >= 2) return 1;
-    const rsx_be_render_state* rs = &P->rs;
     /* (freeze) A blended draw without a depth test -- the HUD, a glow, a light
      * added onto the frame -- lays itself over what its target already holds
      * this frame: left out, that is still a whole picture without it. A
@@ -908,16 +989,19 @@ static int vk_pw_take(vk_eng_pipe* P, u32 t, u32 k, int neg, u64 t0, VkPipeline*
     vk_pw_ent* e = vk_pw_find(vk_pw_hash(&r));
     if (!e) return 0;
     vk_pw_lock();
-    if (s_pw.rec[e->rec].last_run != s_pw.run) {          /* used by this run: kept another 32 */
+    if (s_pw.rec[e->rec].last_run != s_pw.run) {          /* used by this run: its age starts again */
         s_pw.rec[e->rec].last_run = s_pw.run;
+        s_pw.rec[e->rec].last_day = vk_pw_today();
         s_pw.dirty = 1;
         s_pw.last_new = ps3_ft_now();
     }
     vk_pw_unlock();
     int st = __atomic_load_n(&e->st, __ATOMIC_ACQUIRE);
     if (st == VK_PW_QUEUED &&
-        __atomic_compare_exchange_n(&e->st, &st, VK_PW_CLAIMED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        __atomic_compare_exchange_n(&e->st, &st, VK_PW_CLAIMED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&s_pw.claimed, 1ull, __ATOMIC_RELAXED);
         return 0;                                          /* not started: built for the draw instead */
+    }
     if (st == VK_PW_BUILDING) {
         const int skippable = vk_pa_skippable(P, neg);
         while ((st = __atomic_load_n(&e->st, __ATOMIC_ACQUIRE)) == VK_PW_BUILDING) {
@@ -1079,11 +1163,35 @@ static void vk_pa_frame(void)
             vk_sc_maybe_stats("periodic");
         }
     }
+    /* (shader064) "Preparing shaders" in the corner while a prewarm that takes more than a second runs (a
+     * first start, a new driver, a compacted pipeline cache): the game may stutter or show objects late
+     * meanwhile, and the player should know why. PS3RECOMP_VK_PIPE_NOTICE=0: no notice. */
+    { static int s_nt = -1; static u64 s_nt_last; static int s_nt_shown;
+      if (s_nt < 0) { const char* e = getenv("PS3RECOMP_VK_PIPE_NOTICE"); s_nt = !(e && *e == '0'); }
+      if (s_nt && s_pw.npw && s_pw.t0) {
+          const u64 now = ps3_ft_now();
+          if (!s_pw.done && now - s_pw.t0 >= 1000000000ull && now - s_nt_last >= 500000000ull) {
+              char t[96];
+              u32 at = __atomic_load_n(&s_pw.next, __ATOMIC_RELAXED);
+              if (at > s_pw.npw) at = s_pw.npw;
+              snprintf(t, sizeof t, "Preparing shaders: %u of %u", at, s_pw.npw);
+              vk_overlay_notice_update("Preparing shaders", t, 1.5);
+              if (!s_nt_shown) VK_LOG("pipelines: notice \"%s\" (the prewarm is still running after 1 s)\n", t);
+              s_nt_last = now; s_nt_shown = 1;
+          } else if (s_pw.done && s_nt_shown == 1) {
+              char t[96];
+              snprintf(t, sizeof t, "Preparing shaders: done (%u in %.0f s)", s_pw.npw, (double)(s_pw.t1 - s_pw.t0) / 1e9);
+              vk_overlay_notice_update("Preparing shaders", t, 3.0);
+              s_nt_shown = 2;
+          }
+      } }
     if (s_pw.done && !s_pw.said && s_pw.npw) {
         s_pw.said = 1;
         VK_LOG("pipelines: prewarm built %llu of %u recipes in %.1f s (%.0f ms of worker time; %llu failed, %llu "
-               "without their shaders)\n", s_pw.built, s_pw.npw, (double)(s_pw.t1 - s_pw.t0) / 1e9,
-               (double)s_pw.built_ns / 1e6, s_pw.failed, s_pw.missing);
+               "without their shaders; done %.1f s after the caches opened; %llu were taken by draws before)\n",
+               s_pw.built, s_pw.npw, (double)(s_pw.t1 - s_pw.t0) / 1e9,
+               (double)s_pw.built_ns / 1e6, s_pw.failed, s_pw.missing,
+               s_sc_t_open ? (double)(s_pw.t1 - s_sc_t_open) / 1e9 : 0.0, s_pw.claimed);
     }
     if (s_pw.dirty && s_pw.last_new && ps3_ft_now() - s_pw.last_new >= VK_SC_IDLE_NS) {
         s_pw.last_new = 0;                                /* a burst of new recipes ended */

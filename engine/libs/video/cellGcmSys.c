@@ -20,6 +20,7 @@
 #include "../../include/ps3emu/guest_call.h" /* g_ps3_guest_caller for direct handler dispatch */
 #include "../../include/ps3emu/ps3_ftrace.h"  /* PS3_FTRACE timeline */
 #include "../../include/ps3emu/ps3_toggles.h" /* GCM_STALL_GAP_MS, live */
+#include "../../include/ps3emu/ps3_liveab.h"  /* (ft1) PS3_LIVEAB: the in-run A/B (bench only) */
 #include "gcm_fifo_decode.h"                   /* JUMP forms */
 #include "../../runtime/platform/host_place.h" /* PS3_CPU_PLACE: the draining thread's cores */
 #include "rsx_split.h"                         /* (rsx-par) PS3RECOMP_RSX_SPLIT */
@@ -129,12 +130,33 @@ static volatile int s_flip_pending = 0;
 
 /* Flips handed to the present (GCM_FLIP_STATS). */
 static volatile unsigned s_flips_shown;
+void ilp_flip_taken(void);   /* (input064) PS3_INPUT_PROBE, libs/input/input_probe.inc */
+/* (flicker064) One atomic exchange. It was a read and then a plain store of 0: a flip the guest
+ * thread requested between the two (gcm_flip_request sets the flag) was cleared unseen, so that
+ * frame got no present of its own and its draws ran into the next present -- one game frame in
+ * ~700 never shown at the city (PS3RECOMP_ENG_FRAMESIG: 128-pass frames; GCM_FLIP_STATS: import
+ * flips minus shown = 1-2 per 10 s with "0 never shown"). */
+/* (glitch064) The flip being presented names its display buffer to the draw engine. inFAMOUS 2 flips
+ * through the import (no FIFO flip word, so the engine's sink_flip never ran): the engine presented
+ * buffer 0, whose registration it had also missed (cellGcmSetDisplayBuffer runs at boot, before the
+ * window's backend exists, and rsx_draw_engine_enabled() is 0 until then), and so it fell back to the
+ * surface drawn LAST. When a present came after the next frame had begun (the drain had run on into it),
+ * that was one of the next frame's intermediate targets -- a one-frame white / brown / black picture
+ * (PS3RECOMP_ENG_FRAMESIG S field: surface 011C0000 on every flash frame, PS3RECOMP_VK_LUMALOG). Now the
+ * present shows the buffer this flip asked for, registered here if the engine missed it. */
+static void gcm_flip_taken(u32 id)
+{
+    if (id >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM || !rsx_draw_engine_enabled()) return;
+    if (s_display_buffer_set[id])
+        rsx_draw_engine_set_display_buffer(id, 0, s_display_buffers[id].offset, s_display_buffers[id].pitch,
+                                           s_display_buffers[id].width, s_display_buffers[id].height);
+    rsx_draw_engine_flip_taken(id);
+}
 int cellGcm_take_flip_pending(void)
 {
-    int v = s_flip_pending;
-    s_flip_pending = 0;
-    if (v) s_flips_shown++;
-    return v;
+    const int v = __atomic_exchange_n(&s_flip_pending, 0, __ATOMIC_ACQ_REL);
+    if (v) { s_flips_shown++; ilp_flip_taken(); gcm_flip_taken((u32)(v - 1)); }
+    return v != 0;
 }
 
 
@@ -232,7 +254,8 @@ extern u32 vm_read32(unsigned int);
 static u32 s_flip_handler_code    = 0;
 static u32 s_vblank_handler_code  = 0;
 static void ydkj_restore_handler_opd(u32 opd, u32 code) {
-    if (!getenv("YDKJ_HANDLERFIX") || !opd || !code) return;
+    static int s_on = -1; if (s_on < 0) s_on = getenv("YDKJ_HANDLERFIX") ? 1 : 0;   /* (mes) read once: runs per handler tick */
+    if (!s_on || !opd || !code) return;
     extern u8* vm_base; if (!vm_base) return;
     if (vm_read32(opd) == 0) {
         u8* p = vm_base + opd; p[0]=(u8)(code>>24); p[1]=(u8)(code>>16); p[2]=(u8)(code>>8); p[3]=(u8)code;
@@ -656,8 +679,8 @@ void cellGcmSetWaitFlipUnsafe(void) { cellGcmSetWaitFlip(); }
 /* NID: 0x51C9D62B */
 void cellGcmResetFlipStatus(void)
 {
-    { static int n = 0;
-      if (getenv("FLIP_DBG") && PS3_LOG_FIRST(n, 12))
+    { static int n = 0; static int s_fd = -1; if (s_fd < 0) s_fd = getenv("FLIP_DBG") ? 1 : 0;   /* (mes) read once */
+      if (s_fd && PS3_LOG_FIRST(n, 12))
           fprintf(stderr, "[FLIP] ResetFlipStatus%c", 10); }
     FLIP_LOCK();
     s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
@@ -675,8 +698,8 @@ u32 cellGcmGetFlipStatus(void)
      * beat) completes pending flips. The old self-completing version made
      * every wait-for-flip loop exit on its first poll, so titles ran
      * completely unpaced (wave: 95 fps with a fixed-dt simulation). */
-    { static int n = 0;
-      if (getenv("FLIP_DBG") && PS3_LOG_FIRST(n, 24))
+    { static int n = 0; static int s_fd = -1; if (s_fd < 0) s_fd = getenv("FLIP_DBG") ? 1 : 0;   /* (mes) read once */
+      if (s_fd && PS3_LOG_FIRST(n, 24))
           fprintf(stderr, "[FLIP] GetFlipStatus -> %u (0=DONE 1=WAITING)%c",
                   s_flip_status, 10); }
     return s_flip_status;
@@ -1661,8 +1684,10 @@ int cellGcm_take_flip_pending_synced(void)
     u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
     u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
     if (get != put) return 0;   /* frame not fully drained yet */
-    s_flip_pending = 0;
+    const int v = __atomic_exchange_n(&s_flip_pending, 0, __ATOMIC_ACQ_REL);   /* (flicker064) as above */
+    if (!v) return 0;
     s_flips_shown++;
+    gcm_flip_taken((u32)(v - 1));   /* (glitch064) */
     return 1;
 }
 
@@ -1680,6 +1705,12 @@ int cellGcm_take_flip_pending_synced(void)
  * instead starved wrap recycles and wedged the backend -- don't.) */
 #define GCM_REF_QLEN 4096
 static u32 s_ref_q[GCM_REF_QLEN];
+/* (small spoons 5) PS3_GCM_REF_LAT=1: every ~5 s, fences drained / published per second and how long a fence sat queued
+ * (drain -> publish: the pacing gap's share of the guest's RSX wait). PS3_GCM_REF_GAP_US=<us>: the pacing gap (200). */
+static unsigned long long s_ref_qt[GCM_REF_QLEN];
+static int s_ref_lat = -1;
+static unsigned long long s_rl_n, s_rl_ns, s_rl_max, s_rl_held, s_rl_t;
+static long long s_ref_gap_ticks = -1;
 static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consumer: the ticker */
 
 /* A JUMP/CALL whose target has no IO mapping must not be taken. Taking one
@@ -1813,9 +1844,48 @@ void gcm_forget_spu_blocks(void)
 }
 
 static void gcm_sema_kick_if(u32 ea, u32 size);   /* (critic) below, with the kick event */
+/* (m2, 2026-11-28) PS3_PC_PRODUCERS=1 (diagnostic): which job module last PUT each 4 KB page of IO memory, so the
+ * walker can say who wrote each draw it meets outside a native list ([pcr-prod] lines): an SPU job (its module),
+ * or nobody's PUT = the PPU's own command buffer. The producers to turn into native lists (pc-port-design M2). */
+static int s_m2prod = -1;
+static volatile unsigned char s_iopg_mod[1u << 18];
+static volatile unsigned short s_iopg_fr[1u << 18];   /* the walker frame of that PUT */
+static volatile unsigned s_m2_frame;
+static u64 s_m2_n[258], s_m2_rg[64], s_m2_tot;
+static void m2_prod_draw(u32 getoff)
+{
+    const u32 pg = getoff >> 12;
+    unsigned m = pg < (1u << 18) ? s_iopg_mod[pg] : 0u;
+    if (m && (unsigned short)(s_m2_frame - s_iopg_fr[pg]) > 2u) m = 256u;   /* an SPU PUT frames ago: written since by the PPU */
+    s_m2_n[m]++; if (!m || m == 256u) s_m2_rg[(getoff >> 22) & 63u]++;
+    if (!(++s_m2_tot & 0x3FFFFu)) {
+        char b[900]; int bp = 0;
+        bp += snprintf(b + bp, sizeof b - (size_t)bp, "ppu-written %llu (4 MB regions:", (unsigned long long)s_m2_n[0]);
+        for (u32 r = 0; r < 64u; r++) if (s_m2_rg[r] && bp < 700) bp += snprintf(b + bp, sizeof b - (size_t)bp, " 0x%08X %llu", r << 22, (unsigned long long)s_m2_rg[r]);
+        bp += snprintf(b + bp, sizeof b - (size_t)bp, ")");
+        for (u32 k = 1; k < 258u; k++) if (s_m2_n[k] && bp < 860) bp += snprintf(b + bp, sizeof b - (size_t)bp, ", %s %u: %llu", k == 256u ? "stale SPU page (PPU since)" : "job", k == 256u ? 0u : k == 255u ? 999u : k - 1u, (unsigned long long)s_m2_n[k]);
+        fprintf(stderr, "[pcr-prod] last 262144 draws outside native lists, by who wrote the command: %s\n", b);
+        memset(s_m2_n, 0, sizeof s_m2_n); memset(s_m2_rg, 0, sizeof s_m2_rg);
+    }
+}
 void gcm_note_spu_put(u32 ea, u32 size)
 {
+    if (__builtin_expect(s_m2prod != 0, 0)) {
+        if (s_m2prod < 0) { const char* e = getenv("PS3_PC_PRODUCERS"); s_m2prod = e && *e == '1'; }
+        u32 rm = 0; const u32 io = s_m2prod > 0 ? gcm_ea2io_range(ea, &rm) : 0xFFFFFFFFu;
+        if (io != 0xFFFFFFFFu && size) {
+            extern int wws_cur_job_module(void);
+            const int jm = wws_cur_job_module();
+            const unsigned char v = (unsigned char)(jm < 0 ? 255 : jm > 253 ? 254 : jm + 1);
+            for (u32 p = io >> 12; p <= (io + size - 1u) >> 12 && p < (1u << 18); p++) { s_iopg_mod[p] = v; s_iopg_fr[p] = (unsigned short)s_m2_frame; }
+        }
+    }
     gcm_sema_kick_if(ea, size);   /* (critic) PS3RECOMP_GCM_SEMA_KICK: a label the walker waits on */
+    /* (pcr) PS3_PC_RENDER bit 1: name the bytes by their content (rsx_georeg.h): local memory, or IO-mapped */
+    { extern void rsx_georeg_note_put(u32 ea, u32 size);
+      u32 rm = 0;
+      if ((ea >= 0xC0000000u && ea < 0xD0000000u) || gcm_ea2io_range(ea, &rm) != 0xFFFFFFFFu)
+          rsx_georeg_note_put(ea, size); }
     if (!size || size > 0x40000u) return;
     u32 room = 0;
     u32 io = gcm_ea2io_range(ea, &room);
@@ -1954,6 +2024,8 @@ static void gcm_ref_push_at(u32 v, u32 getoff)
         if (PS3_LOG_FIRST(_o, 4)) fprintf(stderr, "[cellGcmSys] fence queue overflow -- oldest dropped\n");
     }
     s_ref_q[t % GCM_REF_QLEN] = v;
+    if (__builtin_expect(s_ref_lat < 0, 0)) { const char* e = getenv("PS3_GCM_REF_LAT"); s_ref_lat = e && *e == '1'; }
+    if (s_ref_lat) s_ref_qt[t % GCM_REF_QLEN] = ps3_ft_now();
     __atomic_thread_fence(__ATOMIC_RELEASE);   /* (rsx-par) the value before the tail a poller reads (a compiler fence on x86) */
     s_ref_qtail = t + 1;
     { const u32 d = s_ref_qtail - s_ref_qhead;   /* (rsx5) PS3RECOMP_LIMITS */
@@ -1981,6 +2053,18 @@ static void gcm_ref_publish_one(void)
     u32 h = s_ref_qhead;
     if (h == s_ref_qtail) return;
     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
+    if (PS3_FT_ON()) { const uint64_t tn = ps3_ft_now(); ps3_ft_span(PS3_FT_REF_PUB, 0, s_ref_q[h % GCM_REF_QLEN], 0, tn, tn); }
+    if (s_ref_lat > 0) {
+        const unsigned long long now = ps3_ft_now(), d = now - s_ref_qt[h % GCM_REF_QLEN];
+        s_rl_n++; s_rl_ns += d; if (d > s_rl_max) s_rl_max = d;
+        if (!s_rl_t) s_rl_t = now;
+        if (now - s_rl_t >= 5000000000ull) {
+            const double sec = (now - s_rl_t) / 1e9;
+            fprintf(stderr, "[reflat] per s: %.0f fences published, queued %.1f us on average (max %.0f us), %.0f held by the pacing\n",
+                    s_rl_n / sec, s_rl_n ? s_rl_ns / 1e3 / s_rl_n : 0.0, s_rl_max / 1e3, s_rl_held / sec);
+            s_rl_n = s_rl_ns = s_rl_max = s_rl_held = 0; s_rl_t = now;
+        }
+    }
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
      * timeline. Same stream = same ordering. */
@@ -2044,7 +2128,44 @@ static int gcm_kw_ready(void)
     return 0;
 }
 
+static void gcm_fifo_kick_wait_body(unsigned ms);
+void ps3_label_written(uint32_t off);   /* (C6) runtime/syscalls/sys_timer.c: PS3_LABEL_WAKE */
+/* (input-c4) PS3_INPUT_PACE=2 sets g_gcm_kw_timing: the time the walker sits here with nothing to
+ * walk (waiting for the title's next commands) -- cellGcm_walker_idle_us: how long it has been idle
+ * right now (0 = it is walking), and the total since the start, both in microseconds. */
+volatile int g_gcm_kw_timing;
+static volatile LONGLONG s_kw_since, s_kw_total;   /* s_kw_since: the idle run's start while inside, else 0 */
+static LONGLONG s_kw_run0, s_kw_last;               /* the run's start, the last wait's end (walker thread) */
+static LARGE_INTEGER s_kw_f;
+unsigned long long cellGcm_walker_idle_us(unsigned long long* total_us)
+{
+    if (!s_kw_f.QuadPart) QueryPerformanceFrequency(&s_kw_f);
+    const LONGLONG since = s_kw_since;
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    if (total_us) *total_us = (unsigned long long)(s_kw_total * 1000000 / s_kw_f.QuadPart);
+    return since ? (unsigned long long)((now.QuadPart - since) * 1000000 / s_kw_f.QuadPart) : 0;
+}
 void cellGcm_fifo_kick_wait(unsigned ms)
+{
+    if (__builtin_expect(PS3_FT_ON(), 0) && !g_gcm_kw_timing) {   /* (mainperf) the walker's wait on the timeline */
+        const uint64_t f0 = ps3_ft_now();
+        gcm_fifo_kick_wait_body(ms);
+        ps3_ft_span(PS3_FT_KICKWAIT, 0, ms, 0, f0, ps3_ft_now());
+        return;
+    }
+    if (!g_gcm_kw_timing) { gcm_fifo_kick_wait_body(ms); return; }
+    if (!s_kw_f.QuadPart) QueryPerformanceFrequency(&s_kw_f);
+    LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
+    /* back-to-back waits (an empty drain pass between them, < 200 us) are one idle run */
+    if (!s_kw_run0 || t0.QuadPart - s_kw_last > s_kw_f.QuadPart / 5000) s_kw_run0 = t0.QuadPart;
+    s_kw_since = s_kw_run0;
+    gcm_fifo_kick_wait_body(ms);
+    QueryPerformanceCounter(&t1);
+    s_kw_since = 0;
+    s_kw_last = t1.QuadPart;
+    s_kw_total += t1.QuadPart - t0.QuadPart;
+}
+static void gcm_fifo_kick_wait_body(unsigned ms)
 {
     static int on = -1;
     if (on < 0) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
@@ -2124,7 +2245,13 @@ static void gcm_ref_live_publish(void)
     if (s_ref_qhead == s_ref_qtail) return;
     if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
-    if (now.QuadPart - s_last_pub < s_freq.QuadPart / 5000) return;   /* paced: a later chance publishes it */
+    if (__builtin_expect(s_ref_gap_ticks < 0, 0)) {
+        const char* e = getenv("PS3_GCM_REF_GAP_US");
+        const long long us = e && *e ? atoll(e) : 200;
+        s_ref_gap_ticks = s_freq.QuadPart * (us < 0 ? 0 : us) / 1000000;
+        if (e && *e) fprintf(stderr, "[cellGcmSys] PS3_GCM_REF_GAP_US=%lld: the live ref's pacing gap\n", us);
+    }
+    if (now.QuadPart - s_last_pub < s_ref_gap_ticks) { if (s_ref_lat > 0) s_rl_held++; return; }   /* paced: a later chance publishes it */
     if (!TryAcquireSRWLockExclusive(&s_ref_pub_lock)) return;
     if (s_ref_qhead != s_ref_qtail) { gcm_ref_publish_one(); s_last_pub = now.QuadPart; }
     ReleaseSRWLockExclusive(&s_ref_pub_lock);
@@ -2397,12 +2524,13 @@ static int gcm_word_needs_act(u32 subch, u32 m, int s1_2d)
 }
 /* (rsx-par) a FIFO flip word's bookkeeping (the walker keeps the stop and the
  * diagnostics) */
+void ilp_flip_walked_at(unsigned io);   /* (input064) PS3_INPUT_PROBE, libs/input/input_probe.inc */
 static void gcm_flip_word_effects(u32 w)
 {
     extern s32 cellGcmSetFlipCommand(u32 bufferId);
     if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
         s_current_display_buffer_id = w & 7u;
-        s_flip_pending = 1;
+        __atomic_store_n(&s_flip_pending, 1 + (int)(w & 7u), __ATOMIC_RELEASE);   /* (glitch064) 1 + the buffer */
         s_flip_request_count++;
     } else {
         cellGcmSetFlipCommand(w & 0xFFu);
@@ -2412,8 +2540,8 @@ void gcm_split_run(u32 kind, u32 a, u32 b, u32 c)
 {
     switch (kind) {
     case RSX_SPLIT_ACT_WORD: gcm_word_effects(a >> 13, a & 0x1FFCu, b, c); break;
-    case RSX_SPLIT_ACT_SEMA: vm_write32(a, b); gcm_sema_kick_if(a, 4u); break;   /* (critic) */
-    case RSX_SPLIT_ACT_FLIP: gcm_flip_word_effects(a); break;
+    case RSX_SPLIT_ACT_SEMA: vm_write32(a, b); gcm_sema_kick_if(a, 4u); ps3_label_written(a - GCM_LABEL_GUEST_BASE); break;   /* (critic); (C6) */
+    case RSX_SPLIT_ACT_FLIP: gcm_flip_word_effects(a); if ((a & 0xFFFFFF00u) == GCM_FLIP_MARKER) ilp_flip_walked_at(b); break;
     default: break;
     }
 }
@@ -2574,6 +2702,7 @@ walk_more:
             u32 g = s_fifo_getoff;
             const u32 pg = g >> 20;
             const u32 eag = gcm_io2ea(g);
+            if (__builtin_expect(s_m2prod < 0, 0)) { const char* e = getenv("PS3_PC_PRODUCERS"); s_m2prod = e && *e == 0x31; }
             int done = 0;
             if (eag) {
                 extern u8* vm_base;
@@ -2587,6 +2716,7 @@ walk_more:
                     if (count) {   /* (a count-0 header is a plain skip in the general walk too) */
                         if (!(subch == 0 || (subch == 1 && fast_s1))) break;
                         if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) break;
+                        if (subch == 0 && method == 0x0100u && count == 2u) break;   /* (pcr) maybe a native list token */
                         const u32 hi = type == 0 ? method + (count - 1u) * 4u : method;
                         if (hi > 0x1FFCu || (method <= 0x0050u && hi >= 0x0050u) ||
                             (method <= 0x1800u && hi >= 0x1800u) || (method <= 0x1D74u && hi >= 0x1D6Cu)) break;
@@ -2598,6 +2728,7 @@ walk_more:
                     s_tr_i++;
                     if (count) {
                         const u32* dws = (const u32*)(hb + ((g + 4u) & 0xFFFFFu));
+                        if (__builtin_expect(s_m2prod > 0, 0) && subch == 0 && method == 0x1808u && dws[0]) m2_prod_draw(g);   /* (m2) */
                         if (split) rsx_split_burst((subch << 13) | method, type == 0, dws, count);
                         else       rsx_draw_engine_burst((subch << 13) | method, type == 0, dws, count);
                     }
@@ -2684,12 +2815,14 @@ walk_more:
                                ps3_ft_span(PS3_FT_FLIP_FIFO, 0, w & 7u, 0, t, t); }
             const int unshown = s_flip_pending;   /* the flip before is still not on screen */
             if (split) {
-                rsx_split_act(RSX_SPLIT_ACT_FLIP, w, 0, 0);   /* (rsx-par) behind the frame's draws */
+                /* (input064) b = the marker's FIFO offset, for PS3_INPUT_PROBE */
+                rsx_split_act(RSX_SPLIT_ACT_FLIP, w, s_fifo_getoff - 4u, 0);   /* (rsx-par) behind the frame's draws */
             } else if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
+                ilp_flip_walked_at(s_fifo_getoff - 4u);   /* (input064) PS3_INPUT_PROBE */
                 /* Queued by _cellGcmSetFlipCommand, which already did the
                  * guest-visible half of the request. */
                 s_current_display_buffer_id = w & 7u;
-                s_flip_pending = 1;
+                __atomic_store_n(&s_flip_pending, 1 + (int)(w & 7u), __ATOMIC_RELEASE);   /* (glitch064) */
                 s_flip_request_count++;
             } else {
                 cellGcmSetFlipCommand(w & 0xFFu);
@@ -2707,7 +2840,7 @@ walk_more:
                              put - s_fifo_getoff < GCM_FIFO_CATCHUP_BYTES;
             if (gcm_flip_stats_on())
                 gcm_flip_stats_note(put, s_fifo_getoff, s_frame_bytes, !stop, unshown);
-            s_frame_bytes = 0;
+            s_frame_bytes = 0; s_m2_frame++;
             if (stop) { why = "flip"; break; }
             continue;
         }
@@ -2849,7 +2982,7 @@ walk_more:
                     if (m == 0x64u)      s_sema_offset = v;
                     else if (m == 0x6Cu) {
                         if (split) rsx_split_act(RSX_SPLIT_ACT_SEMA, la, v, 0);   /* (rsx-par) behind the draws before it */
-                        else vm_write32(la, v);
+                        else { vm_write32(la, v); ps3_label_written(la - GCM_LABEL_GUEST_BASE); }   /* (C6) */
                     }
                     else if (m == 0x68u && vm_read32(la) != v) {
             /* GCM_SEMA_ACQUIRE=1 makes ACQUIRE actually block, which is what
@@ -2895,6 +3028,25 @@ walk_more:
                 s_frame_bytes += 4 + count * 4; s_walk_bytes += 4 + count * 4;
                 s_fifo_getoff += 4 + count * 4;
                 continue;
+            }
+            /* (pcr) PS3_PC_RENDER bit 4: NO_OPERATION x2 = ('PCRN', id) is a native draw list's token (a producer
+             * that knows its draws -- our job 204 -- left it instead of PS3 commands for them): the draw thread
+             * runs the list here, in stream order (rsx_pcr_lists.c) */
+            if (__builtin_expect(s_m2prod < 0, 0)) { const char* e = getenv("PS3_PC_PRODUCERS"); s_m2prod = e && *e == 0x31; }
+            if (__builtin_expect(s_m2prod > 0, 0) && method == 0x1808u && count >= 1u) {   /* (m2) a BEGIN outside a list */
+                const u32 a0 = gcm_io2ea(s_fifo_getoff + 4u);
+                if (a0 && vm_read32(a0)) m2_prod_draw(s_fifo_getoff);
+            }
+            if (subch == 0 && method == 0x0100u && count == 2u && type == 0) {
+                const u32 t0 = gcm_io2ea(s_fifo_getoff + 4u), t1 = gcm_io2ea(s_fifo_getoff + 8u);
+                if (t0 && t1 && vm_read32(t0) == 0x5043524Eu) {
+                    const u32 id = vm_read32(t1);
+                    if (split) rsx_split_native(id);
+                    else { extern void rsx_pcr_exec_list_here(u32 id); rsx_pcr_exec_list_here(id); }
+                    s_frame_bytes += 12; s_walk_bytes += 12;
+                    s_fifo_getoff += 12;
+                    continue;
+                }
             }
             /* A header whose words all go to the draw engine and nothing else
              * (gcm_fifo_burst_ok): handed over whole, read straight from its
@@ -3461,8 +3613,61 @@ u32 cellGcm_display_buffer_count(void)
     return n;
 }
 
+/* (deck) PS3_DBG_FLIP_DELAY_US=<us>: a busy wait of that long in every flip request (the guest's PPU thread that
+ * ends the frame); PS3_DBG_PRESENT_DELAY_US (rsx_vulkan_backend.c) the same on the RSX thread at each present.
+ * A causal test: the thread whose delay lowers the frame rate is on the critical path. */
+void gcm_dbg_spin(const char* name, int* us)
+{
+    if (__builtin_expect(*us < 0, 0)) {
+        const char* e = getenv(name); *us = e ? atoi(e) : 0;
+        if (*us > 0) fprintf(stderr, "[dbg] %s=%d: busy wait per flip\n", name, *us);
+    }
+    if (*us <= 0) return;
+    extern unsigned long long ps3_ms_now(void);
+    struct timespec t0, t; clock_gettime(CLOCK_MONOTONIC, &t0);
+    do { __builtin_ia32_pause(); clock_gettime(CLOCK_MONOTONIC, &t); }
+    while ((t.tv_sec - t0.tv_sec) * 1000000ll + (t.tv_nsec - t0.tv_nsec) / 1000 < *us);
+}
+/* PS3_DBG_FLIP_DELAY_US; (ft1) PS3_LIVEAB's value when it sets one. Its own function: gcm_flip_request keeps its PGO profile. */
+/* (sz1) PS3_DBG_FLIP_DELAY_KIND=mwait: the same delay as MONITORX/MWAITX (ps3_dbgdelay.h: waits in C0 without issuing
+ * work, so it draws next to no power), and a first-delay line that names the thread (the main thread = the process
+ * thread, tid == pid?). PS3_LIVEAB counts each delay in g_ps3_liveab_ev. */
+#include "../../include/ps3emu/ps3_dbgdelay.h"
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+static __attribute__((noinline)) void gcm_dbg_flip_delay_mw(int us)
+{
+    static int said;
+    if (!said) {
+        said = 1;
+#if defined(__linux__)
+        const long tid = syscall(SYS_gettid);
+        fprintf(stderr, "[dbg] flip delay %d us (MWAITX) on tid %ld (%s)\n", us, tid, tid == getpid() ? "the main thread" : "NOT the main thread");
+#endif
+    }
+    extern volatile unsigned long long g_ps3_liveab_ev;
+    __atomic_add_fetch(&g_ps3_liveab_ev, 1, __ATOMIC_RELAXED);
+    ps3_dbg_wait_ns((uint64_t)us * 1000ull, 0);
+}
+static __attribute__((noinline)) void gcm_dbg_flip_delay(void)
+{
+    static int us = -1, mw = -1;
+    int lab = g_ps3_lab[PS3_LAB_FLIP_DELAY];
+    if (__builtin_expect(mw < 0, 0)) { const char* k = getenv("PS3_DBG_FLIP_DELAY_KIND"); mw = k && !strcmp(k, "mwait"); }
+    if (mw) {
+        if (us < 0) { const char* e = getenv("PS3_DBG_FLIP_DELAY_US"); us = e ? atoi(e) : 0; }
+        const int v = lab >= 0 ? lab : us;
+        if (v > 0) gcm_dbg_flip_delay_mw(v);
+        return;
+    }
+    gcm_dbg_spin("PS3_DBG_FLIP_DELAY_US", lab >= 0 ? &lab : &us);
+}
 static s32 gcm_flip_request(u32 bufferId, int in_fifo)
 {
+    gcm_dbg_flip_delay();             /* both kinds: the guest's PPU thread */
+    { extern void ppu_timebase_frame_tick(void); ppu_timebase_frame_tick(); }   /* (deck) PS3_TB_FRAMESTEP_US */
     /* GCM_FLIPCOUNT=1: every flip, with a timestamp. FLIP_DBG caps at 20 lines,
      * which answers "did it ever flip?" and not "is it still flipping, and how
      * fast?" -- the question that matters when a title stops appearing on
@@ -3504,7 +3709,8 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
           }
       } }
 
-    { static int _n=0; if (getenv("FLIP_DBG") && PS3_LOG_FIRST(_n, 20))
+    { static int _n=0, _fd=-1; if (_fd < 0) _fd = getenv("FLIP_DBG") ? 1 : 0;   /* (mainperf) read once */
+      if (_fd && PS3_LOG_FIRST(_n, 20))
         fprintf(stderr, "[FLIP] SetFlipCommand(buf=%u) set=%d\n",
                 bufferId, bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM ? s_display_buffer_set[bufferId] : -1); }
     if (bufferId >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM)
@@ -3526,7 +3732,9 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
             while (b > m && !__atomic_compare_exchange_n(&s_imp_bytes_max, &m, b, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
         }
         s_current_display_buffer_id = bufferId;
-        s_flip_pending = 1;   /* ticker: present BEFORE the next drain */
+        /* ticker: present BEFORE the next drain. (glitch064) 1 + the buffer: the take hands the present
+         * the buffer of THIS flip (cellGcm_take_flip_pending) */
+        __atomic_store_n(&s_flip_pending, 1 + (int)(bufferId & 7u), __ATOMIC_RELEASE);
         s_flip_request_count++;
     }
     /* Flip requested but not yet shown: a subsequent cellGcmSetWaitFlip blocks
@@ -3568,11 +3776,30 @@ s32 cellGcmSetFlipCommand(u32 bufferId) { return gcm_flip_request(bufferId, 0); 
 static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
 {
     if (!ctx || bufferId >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM ||
-        !s_display_buffer_set[bufferId]) return 0;
+        !s_display_buffer_set[bufferId]) {
+        if (gcm_flip_stats_on()) { static int n; if (n++ < 5)
+            fprintf(stderr, "[gcm-flipstats] flip marker refused: ctx 0x%08X buffer %u set %d\n", ctx, bufferId,
+                    bufferId < CELL_GCM_MAX_DISPLAY_BUFFER_NUM ? s_display_buffer_set[bufferId] : -1); }
+        return 0;
+    }
     const u32 end = vm_read32(ctx + 4), cur = vm_read32(ctx + 8);
     /* Never near the end: those bytes are the title's reserve before its
-     * ring wraps, and the recycle above keys on them. */
-    if (cur + 8 + GCM_RECYCLE_SLACK > end || gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
+     * ring wraps, and the recycle above keys on them. (glitch064) That reserve is a ring's: a title's own
+     * small context only needs room for the marker. inFAMOUS 2 issues every flip on one of four 4 KB
+     * contexts of its own (0x40510000.., current 8 bytes in), which the 4 KB slack always refused -- every
+     * flip then fired at call time, a frame before the RSX side had drawn it: the present showed whatever
+     * the drain had reached (PS3RECOMP_VK_LUMALOG one-frame flashes). PS3_GCM_FLIP_SMALLCTX=0: as before. */
+    const u32 cb_opd0 = vm_read32(ctx + 0xC);
+    const int own_ring = cb_opd0 && vm_read32(cb_opd0) == GCM_FIFO_CALLBACK_SENTINEL_EA;
+    static int small_ok = -1;
+    if (small_ok < 0) { const char* e = getenv("PS3_GCM_FLIP_SMALLCTX"); small_ok = !(e && *e == '0'); }
+    const u32 slack = (own_ring || !small_ok) ? GCM_RECYCLE_SLACK : 64u;
+    if (cur + 8 + slack > end || gcm_ea2io(cur) == 0xFFFFFFFFu) {
+        if (gcm_flip_stats_on()) { static int n; if (n++ < 5)   /* (glitch064) why the flip went the import way */
+            fprintf(stderr, "[gcm-flipstats] flip marker refused: ctx 0x%08X begin 0x%08X end 0x%08X current 0x%08X io(current) 0x%08X slack %u\n",
+                    ctx, vm_read32(ctx), end, cur, gcm_ea2io(cur), (unsigned)GCM_RECYCLE_SLACK); }
+        return 0;
+    }
     vm_write32(cur, GCM_FLIP_MARKER | bufferId);
     /* Wrap here, on the guest thread, once the ring is nearly used -- what the
      * SDK's buffer-full callback does. Otherwise the drain thread recycles it
@@ -4324,10 +4551,19 @@ s32 cellGcmSetDefaultFifoSize(u32 size)
  * in the label getter and no flip was EVER issued: the intro-movie pump ran,
  * drew, "flipped" into the wrong function, and the screen stayed black. */
 /* NID: 0x21397818 */
+int  ilp_on(void);                                       /* (input064) PS3_INPUT_PROBE, */
+void ilp_flip_written(unsigned buffer_id, unsigned io);   /* libs/input/input_probe.inc */
+void cellPad_note_flip(void);   /* (input064) cellPad.c: PS3_INPUT_PACE's once-a-frame, on this thread */
 s32 _cellGcmSetFlipCommand(void* ctx, u32 bufferId)
 {
-    if (gcm_flip_into_fifo((u32)(uintptr_t)ctx, bufferId))
+    cellPad_note_flip();
+    /* the probe: the frame the game just built, by where its flip marker lands */
+    const u32 ilp_cur = ilp_on() && ctx ? vm_read32((u32)(uintptr_t)ctx + 8) : 0;
+    if (gcm_flip_into_fifo((u32)(uintptr_t)ctx, bufferId)) {
+        if (ilp_cur) ilp_flip_written(bufferId, gcm_ea2io(ilp_cur));
         return gcm_flip_request(bufferId, 1);
+    }
+    if (ilp_on()) ilp_flip_written(bufferId, ~0u);
     return cellGcmSetFlipCommand(bufferId);
 }
 

@@ -44,6 +44,7 @@
  * -----------------------------------------------------------------------*/
 
 static int s_trophy_initialized = 0;
+static char s_own_comm[16];   /* comm id of the game's own set: the first context created */
 static char s_storage_path[512] = "gamedata/trophies";
 static int  s_storage_path_set = 0;
 
@@ -211,17 +212,24 @@ static u32 trophy_count_unlocked(TrophyContext* ctx)
  * RecompLauncher (ps3_achievements.h): each unlock is posted as a native one,
  * the trophies the player already had as earlier ones, the names once.
  *
- * The notice: "Trophy unlocked: <name>" in the in-game menu's corner, in the
- * language PS3_LANG asks for (TROP_<id>.SFM, else TROP.SFM); hidden while
- * RecompLauncher shows its own; PS3_TROPHY_NOTICE=0: none.
+ * The notice: on Vulkan builds the overlay's trophy popup (vk_overlay_trophy: the
+ * trophy's icon from the pack, its grade, name and description), else "Trophy
+ * unlocked: <name>" in the corner; in the language PS3_LANG asks for (TROP_<id>.SFM,
+ * else TROP.SFM); hidden while RecompLauncher shows its own; PS3_TROPHY_NOTICE=0: none.
+ *
+ * The menu's view (ps3_trophy_ui.h, F2 > Trophies): the pack's list with a copy of
+ * the unlocks (s_ui_unlocked / s_ui_time), made at RegisterContext and after every
+ * unlock, so it stays as it was when the game destroys its context.
  * ------------------------------------------------------------------------*/
 #include "trophy_files.h"
 #include "ps3emu/ps3_achievements.h"
+#include "ps3emu/ps3_trophy_ui.h"
 
 extern const char* ppu_vfs_root;
 #if defined(PS3RECOMP_RSX_VULKAN)
-void vk_overlay_notice_for(const char* text, double secs);           /* libs/video/vk_overlay.cpp */
-#  define TROPHY_SHOW(text) vk_overlay_notice_for(text, 5.0)
+void vk_overlay_trophy(int id);                                      /* libs/video/vk_overlay.cpp: the popup */
+#  define TROPHY_POPUP 1
+#  define TROPHY_SHOW(text) ((void)(text))
 #elif !defined(_WIN32)
 void ps3_overlay_notice(const char* text) __attribute__((weak));     /* libs/video/ps3_overlay.mm */
 #  define TROPHY_SHOW(text) do { if (ps3_overlay_notice) ps3_overlay_notice(text); } while (0)
@@ -237,6 +245,10 @@ static char        s_folder[32];   /* <commId>_<nn> */
 static ps3_ach_def s_ach_defs[TROPHY_FILES_MAX];
 static int         s_ach_started;
 static char        s_files_lock;
+static u8          s_ui_unlocked[SCE_NP_TROPHY_MAX_NUM_TROPHIES];   /* the menu's copy (ps3_trophy_ui.h) */
+static u64         s_ui_time[SCE_NP_TROPHY_MAX_NUM_TROPHIES];
+static int         s_ui_ready;
+static unsigned    s_ui_seq;
 
 static int trophy_env_off(const char* name)
 {
@@ -316,12 +328,117 @@ static int trophy_platinum_check(TrophyContext* ctx, u64 when)
     return plat;
 }
 
+/* The menu's copy of the unlocks (the pack's context only). */
+static void trophy_ui_sync(const TrophyContext* ctx)
+{
+    if (s_set_state != 1) return;
+    char f[32];
+    snprintf(f, sizeof f, "%.9s_%02u", ctx->commId.data, (unsigned)ctx->commId.num);
+    if (strcmp(f, s_folder)) return;
+    for (int i = 0; i < SCE_NP_TROPHY_MAX_NUM_TROPHIES; i++) {
+        __atomic_store_n(&s_ui_time[i], ctx->unlock_time[i], __ATOMIC_RELAXED);
+        __atomic_store_n(&s_ui_unlocked[i], ctx->unlocked[i], __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&s_ui_ready, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&s_ui_seq, 1u, __ATOMIC_RELEASE);
+}
+
+static int trophy_ui_fill(const trophy_def* d, ps3_trophy_info* out)
+{
+    if (!d || !out) return 0;
+    memset(out, 0, sizeof *out);
+    out->id = d->id;
+    out->grade = d->grade;
+    out->hidden = d->hidden;
+    if (d->id >= 0 && d->id < SCE_NP_TROPHY_MAX_NUM_TROPHIES) {
+        out->unlocked = __atomic_load_n(&s_ui_unlocked[d->id], __ATOMIC_RELAXED) != 0;
+        out->unix_time = __atomic_load_n(&s_ui_time[d->id], __ATOMIC_RELAXED);
+    }
+    snprintf(out->name, sizeof out->name, "%s", d->name);
+    snprintf(out->detail, sizeof out->detail, "%s", d->detail);
+    return 1;
+}
+
+int ps3_trophy_ui_count(char* title, size_t title_n)
+{
+    if (!__atomic_load_n(&s_ui_ready, __ATOMIC_ACQUIRE) || s_set_state != 1) return 0;
+    if (title && title_n) snprintf(title, title_n, "%s", s_set.title);
+    return s_set.n;
+}
+int ps3_trophy_ui_at(int i, ps3_trophy_info* out)
+{
+    if (!ps3_trophy_ui_count(NULL, 0) || i < 0 || i >= s_set.n) return 0;
+    return trophy_ui_fill(&s_set.t[i], out);
+}
+int ps3_trophy_ui_get(int id, ps3_trophy_info* out)
+{
+    if (!ps3_trophy_ui_count(NULL, 0)) return 0;
+    return trophy_ui_fill(trophy_set_find(&s_set, id), out);
+}
+unsigned char* ps3_trophy_ui_icon_png(int id, size_t* size)
+{
+    if (s_set_state != 1) return NULL;
+    char name[16];
+    if (id < 0) snprintf(name, sizeof name, "ICON0.PNG");
+    else snprintf(name, sizeof name, "TROP%03d.PNG", id);
+    return (unsigned char*)trp_read_entry_data(&s_trp, name, size);
+}
+unsigned ps3_trophy_ui_seq(void) { return __atomic_load_n(&s_ui_seq, __ATOMIC_ACQUIRE); }
+
 static void trophy_home(char* out, size_t n)
 {
     const char* h = getenv("PS3_TROPHY_HOME");
     if (h && *h) { snprintf(out, n, "%s", h); return; }
     const char* g = getenv("PS3_GAMEDATA_ROOT");
     snprintf(out, n, "%s/dev_hdd0/home/00000001", g && *g ? g : "./gamedata");
+}
+
+/* (GitHub #49) Another title's set (inFAMOUS 2 reads inFAMOUS 1's NPWR00660 for "Continue your story"): the game
+ * creates a context for it, reads the unlocks and destroys it, and never registers it -- on a PS3 that set is
+ * already installed. So a set of another title counts as installed when its unlocks are on disk, from (first found):
+ *   <gamedata>/trophies/<commId>.json            (this port's own format)
+ *   <home>/trophy/<commId>/TROPUSR.DAT           (an RPCS3 trophy folder copied beside the port's saves)
+ *   <PS3_TROPHY_RPCS3_DIR's home>/trophy/<commId>/TROPUSR.DAT   (RPCS3's own folder)
+ * PS3_TROPHY_FOREIGN=0: never (the old behaviour: the game skips the import). */
+static void trophy_foreign_load(TrophyContext* ctx)
+{
+    if (trophy_env_off("PS3_TROPHY_FOREIGN")) return;
+    char fp[1200];
+    trophy_get_filepath(&ctx->commId, fp, sizeof fp);
+    FILE* ff = fopen(fp, "r");
+    if (ff) {
+        fclose(ff);
+        trophy_load(ctx);
+        ctx->registered = 1;
+        printf("[sceNpTrophy] set of another title %.9s: its unlocks from %s\n", ctx->commId.data, fp);
+        return;
+    }
+    char homes[2][1024]; int nh = 0;
+    trophy_home(homes[nh], sizeof homes[nh]); nh++;
+    const char* r = getenv("PS3_TROPHY_RPCS3_DIR");
+    if (r && *r && trophy_rpcs3_home(r, homes[nh], sizeof homes[nh])) nh++;
+    for (int h = 0; h < nh; h++) {
+        snprintf(fp, sizeof fp, "%s/trophy/%.9s_%02u/TROPUSR.DAT", homes[h], ctx->commId.data, (unsigned)ctx->commId.num);
+        size_t len = 0;
+        uint8_t* b = trophy_read_file(fp, &len);
+        if (!b) continue;
+        static tropusr_state st[TROPHY_FILES_MAX];
+        const int n = tropusr_parse(b, len, st, TROPHY_FILES_MAX);
+        free(b);
+        if (n < 0) { printf("[sceNpTrophy] set of another title: %s does not read as a TROPUSR.DAT, skipped\n", fp); continue; }
+        int got = 0;
+        for (int k = 0; k < n && k < TROPHY_FILES_MAX; k++) {
+            if (!st[k].state || st[k].id >= SCE_NP_TROPHY_MAX_NUM_TROPHIES) continue;
+            ctx->unlocked[st[k].id] = 1;
+            ctx->unlock_time[st[k].id] = trophy_unix_from_tick(st[k].time1);
+            got++;
+        }
+        ctx->registered = 1;
+        printf("[sceNpTrophy] set of another title %.9s: %d unlock(s) from %s\n", ctx->commId.data, got, fp);
+        return;
+    }
+    printf("[sceNpTrophy] set of another title %.9s: no unlocks on disk (its .json, or %s/trophy/%.9s_%02u/TROPUSR.DAT)\n",
+           ctx->commId.data, homes[0], ctx->commId.data, (unsigned)ctx->commId.num);
 }
 
 /* The folder(s) from our state. at_start: the pack's files too. */
@@ -392,7 +509,12 @@ static void trophy_notice(int id)
     if (d && d->name[0]) snprintf(text, sizeof text, pt ? "Troféu desbloqueado: %s" : "Trophy unlocked: %s", d->name);
     else snprintf(text, sizeof text, pt ? "Troféu desbloqueado (#%d)" : "Trophy unlocked (#%d)", id);
     printf("[sceNpTrophy] %s\n", text);
-    if (!ps3_ach_quiet()) TROPHY_SHOW(text);
+    if (ps3_ach_quiet()) return;
+#ifdef TROPHY_POPUP
+    vk_overlay_trophy(id);
+#else
+    TROPHY_SHOW(text);
+#endif
 }
 
 /* ---------------------------------------------------------------------------
@@ -463,6 +585,14 @@ s32 sceNpTrophyCreateContext(SceNpTrophyContext* context,
             s_contexts[i].in_use = 1;
             s_contexts[i].commId = *commId_h;
             s_contexts[i].total_trophies = SCE_NP_TROPHY_MAX_NUM_TROPHIES;
+            /* inFAMOUS 2 reads the unlocks of inFAMOUS 1 (NPWR00660) through a second context and never registers it
+             * (on a PS3 the other title's set is already installed).  A set of another title whose unlocks are on disk
+             * (<gamedata>/trophies/<commId>.json) therefore counts as installed: registered, with its saved unlocks. */
+            if (!s_own_comm[0]) {
+                snprintf(s_own_comm, sizeof s_own_comm, "%.9s", commId_h->data);
+            } else if (strncmp(s_own_comm, commId_h->data, 9) != 0) {
+                trophy_foreign_load(&s_contexts[i]);
+            }
             vm_write32(GUEST_EA(context), (u32)i);
             printf("[sceNpTrophy] CreateContext(commId=\"%s\") -> ctx=%d\n",
                    commId_h->data, i);
@@ -557,6 +687,7 @@ s32 sceNpTrophyRegisterContext(SceNpTrophyContext context,
     if (trophy_platinum_check(&s_contexts[context], 0) >= 0) trophy_save(&s_contexts[context]);
     trophy_files_update(&s_contexts[context], 1);
     trophy_report_start(&s_contexts[context]);
+    trophy_ui_sync(&s_contexts[context]);
     s_contexts[context].registered = 1;
 
     printf("[sceNpTrophy] RegisterContext(ctx=%d, handle=%d, statusCb=0x%08X, "
@@ -741,6 +872,7 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
 
     /* Save immediately; then the RPCS3-layout folder, RecompLauncher, the notice */
     trophy_save(&s_contexts[context]);
+    trophy_ui_sync(&s_contexts[context]);
     trophy_files_update(&s_contexts[context], 0);
     if (!trophy_is_platinum(trophyId)) ps3_ach_post(PS3_ACH_EV_NATIVE, (uint32_t)trophyId);
     trophy_notice(trophyId);

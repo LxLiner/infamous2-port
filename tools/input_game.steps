@@ -1,0 +1,12 @@
+# Input-latency probe in gameplay (input064, 2026-11-25): the m08-bomb-scare checkpoint (Cole free to move ~25 s after
+# the first world frame), camera turns on the right stick from the anchor (PAD_SCRIPT). For the camera stages (K, the
+# free-camera frame line) the dialogue-cutscene view of input_probe.steps has no free camera.
+#   powershell -File tools\ilp_run.ps1 -Tag <tag> -Steps tools\input_game.steps -Save m08-bomb-scare
+#! seconds 300
+#! worldmark 30
+#! pad w2:0x800000:1,w5:0x400000:1,w8:0x800000:1,w11:0x400000:1,w14:0x800000:1,w17:0x400000:1,w20:0x800000:1,w23:0x400000:1,w26:0x800000:1,w29:0x400000:1,w32:0x800000:1,w35:0x400000:1,w38:0x800000:1,w41:0x400000:1,w44:0x800000:1,w47:0x400000:1,w50:0x800000:1,w53:0x400000:1
+anchorfile 260
+at 20
+shot turn
+at 58
+close

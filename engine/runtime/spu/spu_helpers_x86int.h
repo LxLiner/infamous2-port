@@ -17,6 +17,29 @@
 
 #define SPU__XI static inline __attribute__((always_inline))
 
+/* (cpu-compat, 2026-11-30) The x86-64-v2 module (SSE4.1, no AVX2): AVX2's per-lane shifts and the
+ * 32-bit gather, lane by lane with AVX2's rules (a count past 31: 0, or the sign for the arithmetic
+ * shift). Every other op here is SSE2..SSE4.1 already. */
+#if !defined(__AVX2__)
+SPU__XI __m128i spu__xi_shv(__m128i x, __m128i n, int kind) {
+    uint32_t v[4], c[4];
+    _mm_storeu_si128((__m128i*)v, x); _mm_storeu_si128((__m128i*)c, n);
+    for (int i = 0; i < 4; i++)
+        v[i] = kind == 0 ? (c[i] > 31u ? 0u : v[i] << c[i])
+             : kind == 1 ? (c[i] > 31u ? 0u : v[i] >> c[i])
+                         : (uint32_t)((int32_t)v[i] >> (c[i] > 31u ? 31u : c[i]));
+    return _mm_loadu_si128((const __m128i*)v);
+}
+SPU__XI __m128i spu__xi_gather32(const int* base, __m128i idx) {
+    return _mm_setr_epi32(base[_mm_extract_epi32(idx, 0)], base[_mm_extract_epi32(idx, 1)],
+                          base[_mm_extract_epi32(idx, 2)], base[_mm_extract_epi32(idx, 3)]);
+}
+#define _mm_sllv_epi32(x, n) spu__xi_shv((x), (n), 0)
+#define _mm_srlv_epi32(x, n) spu__xi_shv((x), (n), 1)
+#define _mm_srav_epi32(x, n) spu__xi_shv((x), (n), 2)
+#define _mm_i32gather_epi32(base, idx, scale) spu__xi_gather32((base), (idx))   /* (scale 4 only here) */
+#endif
+
 /* ---- word / halfword arithmetic ---- */
 SPU__XI u128 spu__xi_a(u128 a, u128 b)   { return spu__xs(_mm_add_epi32(spu__xl(a), spu__xl(b))); }
 SPU__XI u128 spu__xi_sf(u128 a, u128 b)  { return spu__xs(_mm_sub_epi32(spu__xl(b), spu__xl(a))); }

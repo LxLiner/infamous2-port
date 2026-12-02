@@ -33,6 +33,8 @@ void rsx_split_method(u32 method, u32 arg);
 /* A walker action (RSX_SPLIT_ACT_*), queued behind everything before it.
  * Every action may write a label the walker reads. */
 void rsx_split_act(u32 kind, u32 a, u32 b, u32 c);
+/* (pcr) PS3_PC_RENDER bit 4: a native draw list's token met by the walk: queued (split) or run (rsx_pcr_lists.c) */
+void rsx_split_native(u32 id);
 /* Before the walker reads a label (semaphore acquire): every queued action
  * that may write one has run. */
 void rsx_split_wait_labels(void);

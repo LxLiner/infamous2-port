@@ -481,6 +481,16 @@ s32 cellFsClose(CellFsFd fd)
 }
 
 /* NID: 0xBABF9143 */
+static void ps3_fswatch(const char* who, const char* path, long pos, uint32_t ea, uint64_t size, uint64_t got, uint32_t lr)
+{   /* (2026-11-29 ice) PS3_FSWATCH=<guest ea>,<bytes>: file reads that land in that range (texture streaming into VRAM) */
+    static int on = -1; static unsigned long lo, hi; static int n;
+    if (on < 0) { const char* e = getenv("PS3_FSWATCH"); on = 0;
+        if (e && *e) { const char* c = strchr(e, ','); lo = strtoul(e, NULL, 0); hi = lo + (c ? strtoul(c + 1, NULL, 0) : 0x10000ul); on = 1; } }
+    if (!on || (uint64_t)ea + size <= lo || ea >= hi || n >= 4000) return;
+    n++;
+    fprintf(stderr, "[fswatch] %s '%s' file off %ld size 0x%llX got 0x%llX -> guest 0x%08X..0x%08llX lr 0x%08X\n",
+            who, path ? path : "?", pos, (unsigned long long)size, (unsigned long long)got, ea, (unsigned long long)ea + size, lr);
+}
 s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
 {
     if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
@@ -502,7 +512,9 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
         extern void (*g_vm_host_io_hook)(uint32_t ea, uint32_t len, int end);
         void (*const io_hook)(uint32_t, uint32_t, int) = g_vm_host_io_hook;
         if (io_hook) io_hook((uint32_t)buf, (uint32_t)nbytes, 0);
+        const long fw_pos = ftell(s_files[fd].host_fp);
         bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
+        ps3_fswatch("cellFsRead", NULL, fw_pos, (uint32_t)(uintptr_t)buf, nbytes, bytes_read, 0);   /* (ice) */
         if (io_hook) io_hook((uint32_t)buf, (uint32_t)nbytes, 1);
     }
 

@@ -8,7 +8,7 @@
 #          files, saves), eboot\, the desktop shortcut, and "Optimise for this PC"'s profile (work\pgo-setup\
 #          setup-*.profdata, ~30 MB): an update compiles with it instead of training again while it still fits
 # Both ways delete what a training left behind: work\port\build-train, the runs' save copies and counters.
-# A later update then downloads the port's tools again (about 48 MB) and translates the game again. Never runs in
+# A later update then downloads the port's tools again (about 110 MB) and translates the game again. Never runs in
 # the development folder (it has PLAN.md) unless -Force. Prints "freed: <GB>" for Setup.
 #   tools\setup_cleanup.ps1 -KeepBuildCache   (what Setup does after a build, unless told otherwise)
 # keeps the port's tools and the build files for the next update instead: tools-cache\slim (about 220 MB) and
@@ -60,7 +60,8 @@ if (-not $env:PORT_SONY_DOWNLOADS) { Remove-Tree (Join-Path $root "work\sony-dow
 foreach ($l in Get-ChildItem -LiteralPath (Join-Path $root "work\logs") -Filter "compile*.log" -ErrorAction SilentlyContinue) {
     try { Remove-Item -LiteralPath $l.FullName -Force -ErrorAction Stop } catch { "  could not delete $($l.Name)" }
 }
-$game = @("Infamous2Recomp.exe", "SDL2.dll", "Infamous2Game.dll", "Infamous2Recomp.pdb", "Infamous2Game.pdb")
+$game = @("Infamous2Recomp.exe", "SDL2.dll", "Infamous2Game.dll", "Infamous2Recomp.pdb", "Infamous2Game.pdb", "Infamous2Game_v2.dll", "Infamous2Game_v2.pdb",
+          "nvngx_dlss.dll", "nvngx_dlss_LICENSE.txt", "amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_LICENSE.md")   # DLSS / FSR beside the exe
 if ($KeepBuildCache) {
     "  cleaning up: logs and leftovers; the port's tools and the build files stay for quick updates"
     $kept = 0L

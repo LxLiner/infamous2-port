@@ -78,25 +78,9 @@ if (-not (Test-Path -LiteralPath $Exe)) { throw "not built yet: $Exe (python -I 
 $game = Join-Path $root "game"
 
 # --- this PC (a copied folder may start on another one) ---------------------------------------
-# The game is built for CPUs with AVX2: on one without, a clear message instead of a crash. Checked once per PC.
-$cpuMark = Join-Path $root "work\cpu-ok.txt"
-$cpuName = try { [string](Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0" -ErrorAction Stop).ProcessorNameString } catch { "?" }
-$cpuKey = "$env:COMPUTERNAME|$($cpuName.Trim())"
-if (-not ((Test-Path -LiteralPath $cpuMark) -and ([IO.File]::ReadAllText($cpuMark).Trim() -eq $cpuKey))) {
-    $avx2 = $true
-    try {
-        if (-not ("PortPlay.Cpu" -as [type])) {
-            Add-Type -Namespace PortPlay -Name Cpu -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint f);'
-        }
-        $avx2 = [PortPlay.Cpu]::IsProcessorFeaturePresent(40)   # PF_AVX2_INSTRUCTIONS_AVAILABLE
-    } catch {}
-    if (-not $avx2) {
-        "This PC's CPU ($($cpuName.Trim())) has no AVX2, and the game is built for CPUs with it (Intel 4th gen / AMD Ryzen or newer)."
-        "It can't run on this PC."
-        exit 1
-    }
-    try { New-Item -ItemType Directory -Force (Split-Path -Parent $cpuMark) | Out-Null; [IO.File]::WriteAllText($cpuMark, $cpuKey) } catch {}
-}
+# (cpu-compat, v0.6.4) No CPU check here any more: a CPU without AVX2 gets the version of the game built for it
+# (Infamous2Game_v2.dll, made by Setup), and the engine itself checks the CPU (cpuid) before it starts and says
+# plainly when one is too old (below SSE4.2). Windows' feature flags were not reliable for this on older Windows 10.
 # The game program of v0.6.1 and older needs Microsoft's Visual C++ runtime, which is not part of Windows: on a PC
 # without it the game did not start (v0.6.2's has it built in). Said here instead: the DLL names the program asks
 # for are in its file as plain text; each must be beside it or in Windows' own folder.

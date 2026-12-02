@@ -903,6 +903,20 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
     while (s_mix_thread_running) {
         const int room = audio_backend_room();
         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
+#if AUDIO_BACKEND_WASAPI
+        /* (night 2026-12-01) the device found nothing to play: an audible gap the
+         * recorded mix (AUDIO_WAV) cannot show. One line a second at most, with
+         * the count since the last one (the test suite's ear reads it). */
+        if (room >= 0 && s_wasapi_buf_frames && (UINT32)room >= s_wasapi_buf_frames && blocks > 400) {
+            static ULONGLONG last_ms; static unsigned n_gap;
+            n_gap++;
+            const ULONGLONG now_ms = GetTickCount64();
+            if (now_ms - last_ms >= 1000) {
+                fprintf(stderr, "[cellAudio] output gap: the device ran dry (%u time(s) since the last line)%c", n_gap, 10);
+                n_gap = 0; last_ms = now_ms;
+            }
+        }
+#endif
         if (room < 0) {
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             const long long due = q0.QuadPart +

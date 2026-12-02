@@ -28,6 +28,7 @@
  * Switches (read once at start; one "[dlogic]" line lists what is on):
  *   PS3_D=0                  everything off (the lifted functions run; the hooks pass through)
  *   PS3_D_TICK, PS3_D_POLL, PS3_D_QSORT = 0|1   one part (default 1); PS3_D_MEMCPY=1 (default 0)
+ *   PS3_D_GP=0|1             the tick reads the getParent thunk 0x6E3248 -> 0x4A9980 natively (default 1; 0 = calls it)
  *   PS3_D_CHECK=1            every part that has one runs its check mode instead (also PS3_D_<NAME>_CHECK=1):
  *       TICK  the game's own 0x32E030 runs; at its array_copy_resize call (0x6AB340 from 0x32E5C0) the
  *             native parent-before-child order is computed from the same lists and compared with the
@@ -244,6 +245,8 @@ static void digest_frame(uint32_t a1)
  * ============================================================================================ */
 /* getParent (vt+0xC): a plain field load is read directly; anything else is the game's call */
 #define GP_SLOTS 256
+#define GP_4A9980 (INT32_MIN + 1)
+static int s_gp_native = 1;   /* PS3_D_GP */
 static struct { uint32_t vt; int32_t d; } s_gp[GP_SLOTS];   /* d: field offset, or INT32_MIN = call it */
 static int32_t gp_kind(uint32_t vt)
 {
@@ -254,6 +257,13 @@ static int32_t gp_kind(uint32_t vt)
     if (code && code < 0x30000000u) {
         const uint32_t w0 = R32(code), w1 = R32(code + 4);
         if ((w0 & 0xFFFF0000u) == 0x80630000u && w1 == 0x4E800020u) d = (int16_t)(w0 & 0xFFFF);   /* lwz r3,d(r3); blr */
+        /* (phys) the world tick's getParent for all of its ~650 objects a frame: the thunk 0x6E3248 (addi r3,r3,-0xA0;
+         * b 0x4A9980), 0x4A9980 = { p = [r3+0x1C]; return p && [p+0xA8] != -1 ? p + 0xA0 : 0 } (13 instructions,
+         * no stores; r0/r9/r11/cr7 scratch). Checked word for word before it is read natively (PS3_D_GP=0: called). */
+        else if (s_gp_native && code == 0x006E3248u && w0 == 0x3863FF60u && w1 == 0x4BDC6734u &&
+                 R32(0x4A9980u) == 0x8123001Cu && R32(0x4A9984u) == 0x2F890000u && R32(0x4A998Cu) == 0x386900A0u &&
+                 R32(0x4A99A0u) == 0x800B00A8u && R32(0x4A99A4u) == 0x2F80FFFFu)
+            d = GP_4A9980;
     }
     if (d == INT32_MIN) first_warn("getParent is not a plain field load (called)", vt, code);
     s_gp[k].vt = vt; s_gp[k].d = d;
@@ -263,6 +273,11 @@ static inline uint32_t get_parent(ppu_context* c, uint32_t obj, uint32_t lr)
 {
     const uint32_t vt = R32(obj);
     const int32_t d = gp_kind(vt);
+    if (d == GP_4A9980) {
+        S.gp_native++;
+        const uint32_t p = R32(obj - 0xA0u + 0x1Cu);
+        return (p && R32(p + 0xA8u) != 0xFFFFFFFFu) ? p + 0xA0u : 0;
+    }
     if (d != INT32_MIN) { S.gp_native++; return R32(obj + (uint32_t)d); }
     S.gp_guest++;
     c->gpr[3] = obj;
@@ -585,8 +600,11 @@ static void tick_native(ppu_context* c)
     S.t_total += tsc() - t0;
 }
 
+void inf2_rthread_fence(ppu_context* c);   /* inf2_rthread.c: M7 overlap, main waits for the render queue */
+int inf2_rthread_overlap(void);
 static void hook_tick(ppu_context* c, ppu_hook_body body)
 {
+    if (c->thread_id == 1) inf2_rthread_fence(c);   /* (a no-op unless PS3_PC_RTHREAD=2) */
     const uint32_t a1 = (uint32_t)c->gpr[3];
     S.frames++;
     if (s_tick && !s_tick_chk) tick_native(c);
@@ -976,15 +994,20 @@ static DWORD WINAPI stats_main(LPVOID arg) { (void)arg; stats_loop(); return 0; 
 static void* stats_main(void* arg) { (void)arg; stats_loop(); return NULL; }
 #endif
 
+void inf2_physics_install(void);   /* inf2_physics.c (kept in the link through this call) */
+void inf2_rthread_install(void);   /* inf2_rthread.c (M7 render thread; the same) */
 void inf2_dlogic_install(void)
 {
     static int done;
     if (done) return;
     done = 1;
+    inf2_physics_install();
+    inf2_rthread_install();
     const int all = env_flag("PS3_D", 1);
     const int chk = env_flag("PS3_D_CHECK", 0);
     s_tick = all && env_flag("PS3_D_TICK", 1);
     s_poll = s_tick && env_flag("PS3_D_POLL", 1);
+    s_gp_native = env_flag("PS3_D_GP", 1);
     s_poll_chk = s_poll && env_flag("PS3_D_POLL_CHECK", 0);   /* (needs the native tick: PS3_D_CHECK runs the game's) */
     s_qsort = all && env_flag("PS3_D_QSORT", 1);
     s_memcpy = all && env_flag("PS3_D_MEMCPY", 0);   /* default off: see the header */
@@ -1001,7 +1024,7 @@ void inf2_dlogic_install(void)
     }
     tsc_calibrate();
     /* a part that is off leaves its slot empty (the lifted function, one never-taken branch) */
-    if (s_tick || s_tick_chk || s_digest) ppu_hook_set(0x0032E030u, hook_tick);
+    if (s_tick || s_tick_chk || s_digest || inf2_rthread_overlap()) ppu_hook_set(0x0032E030u, hook_tick);
     if (s_tick_chk) ppu_hook_set(0x006AB340u, hook_copy_resize);
     if (s_qsort || s_qsort_chk) ppu_hook_set(0x00629138u, hook_qsort);
     if (s_memcpy) { ppu_hook_set(0x00626900u, hook_memcpy); ppu_hook_set(0x00630538u, hook_memset); }

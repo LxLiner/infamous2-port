@@ -8,7 +8,7 @@
 #   19-44 s  walk forward (left stick), into the street
 # Run: tools\fast.ps1 -Tag X -Steps tools\fast_city.steps
 #! seconds 200
-#! anchor_range 55:100
+#! anchor_range 15:100
 #! savefrom work\saves\first-save\gamedata
 #! fastmovies 1
 #! windows 2:10,11:18,22:44

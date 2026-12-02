@@ -1,6 +1,6 @@
 # The slim Setup's own tools (v0.6.0), instead of 1.4 GB of build tools: the prebuilt engine (Infamous2Recomp.exe +
 # SDL2.dll: no game code in it), the official clang + lld (only what a module build needs), python.org's embeddable
-# Python and PyPI's pycryptodome (tools\ps3tool.py is fast with it). About 48 MB, listed with their sizes and SHA-256
+# Python and PyPI's pycryptodome (tools\ps3tool.py is fast with it). About 110 MB, listed with their sizes and SHA-256
 # in tools\slim_assets.json (made by tools\make_slim_assets.py) and attached to the GitHub release it names.
 # Dot-sourced by tools\setup_build.ps1:
 #   Install-SlimTools        each asset downloaded (unless its folder already holds that SHA-256), checked, unpacked

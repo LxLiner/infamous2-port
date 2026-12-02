@@ -3,6 +3,12 @@
  * "it's a setting for gamers, no need for all the text"). Included by vk_overlay.cpp
  * after every page helper (light, update, lowend, aa, remap, mouse).
  *
+ * [menu-g] 2026-11-25 (request: "easier to use and easy to read"): the settings are found by GROUPS
+ * named for what a player looks for (kGroups, vk_overlay.cpp: Display, Resolution, Image quality,
+ * World detail, Lighting, ...), listed by name in a column on the left instead of the icon rail.
+ * Controller: Up / Down pick a group, Right or Cross go into it, Circle goes back to the groups and
+ * closes from there; L1 / R1 still step through the groups from anywhere. Bigger text throughout.
+ *
  *   The game stays visible: a dark panel on the left (780 of 1280) fades into it.
  *   A slim icon rail picks the page (the last icon: About); the header names it. One row per setting: the
  *   label left; right a controller-style "< value >" with dots for its place in the
@@ -30,6 +36,8 @@
  * proportion at any window size and the game shows on the right (ultrawide: more of it).
  */
 #include "../../include/ps3emu/ps3_cheats.h"
+#include "../../include/ps3emu/ps3_trophy_ui.h"   /* [trophies] the Trophies page */
+#include "../../include/ps3emu/ps3_discord.h"   /* [discord] About: Show on Discord */
 #include <ctype.h>
 #include <functional>
 
@@ -39,6 +47,14 @@ int  vk_overlay_cheat_failed(const ps3_cheat* c);
 void vk_overlay_cheats_refresh(void);
 void vk_overlay_cheats_set_remember(int on);
 }
+
+/* [trophies] vk_overlay_trophies.inc (included after this file) */
+static void trophy_badge(ImDrawList* dl, ImVec2 c, float r, char g, bool lit, float a);
+static void trophy_cup(ImDrawList* dl, ImVec2 c, float size, ImU32 col, bool filled);
+static ImTextureData* trophy_icon(int id, int* state);
+static const char* trophy_grade_name(char g);
+static int trophy_points(char g);
+static std::string trophy_when(uint64_t unix_secs, bool clock);
 
 /* ---- rows ----------------------------------------------------------------- */
 enum { RK_CHOICE, RK_TOGGLE, RK_SLIDER, RK_ACTION, RK_HEAD, RK_INFO };   /* RK_INFO: a line to read (About), vtext at its right */
@@ -65,6 +81,10 @@ struct MRow {
     uint64_t vars = 0;                   /* the kVar settings it shows (census) */
     const char* extra = NULL;            /* a setting outside kVar (census, logs) */
     ImTextureData* pic = NULL;           /* a mod's preview picture (the card) */
+    char badge = 0;                      /* [trophies] a grade badge before the label ('P' 'G' 'S' 'B', '?' a secret one) */
+    bool badge_lit = false;              /*            unlocked: in colour; locked: grey, the label muted */
+    bool grades_row = false;             /*            the badges with "got / of" for each grade (grades[]) */
+    int grades[8] = { 0 };               /*            P G S B: unlocked, total */
     std::function<void(int)> set;        /* choice: index; toggle: 0 / 1 */
     std::function<void(float)> setf;     /* slider value; action amount */
     std::function<void()> press;         /* action */
@@ -172,14 +192,15 @@ static char   s_nav_script[8];       /* the timed script's nav=<key>: one simula
 static int    s_nav_script_n;
 static char   s_zip_res[2400];       /* the last zip install's report */
 static int    s_zip_kind;
+static bool   s_colfocus = true;     /* [menu-g] the focus is in the group column (the menu opens there) */
 
 static const char* const kTabName[TAB_ABOUT + 1] = { "Display", "Graphics", "Audio", "Controls", "HUD", "Lighting",
-                                                     "Effects", "Mods", "Update", "Cheats", "About" };
+                                                     "Effects", "Mods", "Update", "Trophies", "Cheats", "About" };
 
 static void menu_sub(int sub)
 {
     if (sub == s_sub) return;
-    fprintf(stderr, "[overlay] menu: %s %s\n", kTabName[tab_page(s_tab)], sub == SUB_REMAP ? "> Buttons and keys" : sub == SUB_ZIP ? "> Install from zip"
+    fprintf(stderr, "[overlay] menu: %s %s\n", grp(s_tab).name, sub == SUB_REMAP ? "> Buttons and keys" : sub == SUB_ZIP ? "> Install from zip"
                                                                : sub == SUB_NOTES ? "> What's new" : "< back");
     const int from = s_sub;
     s_sub = sub;
@@ -193,7 +214,7 @@ static void menu_set_tab(int t)
     if (t != s_tab || s_sub) {
         if (!s_sub) s_page_key[s_tab & 15] = s_fkey;
         if (s_sub) { remap_cancel(); s_sub = SUB_NONE; }
-        fprintf(stderr, "[overlay] menu: page %s\n", kTabName[tab_page(t)]);
+        fprintf(stderr, "[overlay] menu: page %s\n", grp(t).name);
         s_tab = t;
         s_fkey = s_page_key[t & 15];
         s_fi = 0;
@@ -209,6 +230,7 @@ static void menu_closed(void)
     s_drag_id.clear();
     if (s_sub) { s_sub = SUB_NONE; s_fkey.clear(); }
     s_card_top = 0.0f;
+    s_colfocus = true;   /* [menu-g] the groups first, next time */
 }
 
 /* The timed script (PS3RECOMP_OVERLAY_MENU_AT): sub=remap|zip|notes|none, focus=<row id>
@@ -219,10 +241,10 @@ static void menu_script(const char* w)
     if (!SDL_strncasecmp(w, "sub=", 4)) {
         const char* s = w + 4;
         s_sub_want = !SDL_strcasecmp(s, "remap") ? SUB_REMAP : !SDL_strcasecmp(s, "zip") ? SUB_ZIP : !SDL_strcasecmp(s, "notes") ? SUB_NOTES : SUB_NONE;
-        if (s_sub_want == SUB_REMAP) s_tab_want = 3;
-        else if (s_sub_want == SUB_ZIP) s_tab_want = TAB_MODS;
-        else if (s_sub_want == SUB_NOTES) s_tab_want = TAB_UPDATE;
-    } else if (!SDL_strncasecmp(w, "focus=", 6)) s_focus_req = w + 6;
+        if (s_sub_want == SUB_REMAP) s_tab_want = grp_of_page(3);
+        else if (s_sub_want == SUB_ZIP) s_tab_want = grp_of_page(TAB_MODS);
+        else if (s_sub_want == SUB_NOTES) s_tab_want = grp_of_page(TAB_UPDATE);
+    } else if (!SDL_strncasecmp(w, "focus=", 6)) { s_focus_req = w + 6; s_colfocus = false; }
     else if (!SDL_strncasecmp(w, "nav=", 4)) { snprintf(s_nav_script, sizeof s_nav_script, "%s", w + 4); s_nav_script_n = 1; }
     else if (!SDL_strncasecmp(w, "split=", 6)) { const float f = (float)atof(w + 6); s_split = f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f; }
     set_open(1);
@@ -237,6 +259,7 @@ static void menu_escape(void)
     if (s_upd_ask) { s_upd_cancel = true; return; }
     if (remap_escape() || remap_capturing()) return;
     if (s_sub) { s_sub_want = SUB_NONE; return; }
+    if (!s_colfocus) { s_colfocus = true; fprintf(stderr, "[overlay] menu: back to the groups\n"); return; }   /* [menu-g] rows -> groups -> close */
     set_open(0);
 }
 
@@ -350,7 +373,10 @@ static void icon(ImDrawList* dl, int which, ImVec2 c, float size, ImU32 col)
     case 8:   /* update: a download */
         line(12, 4, 12, 15); poly({ 7, 10, 12, 15, 17, 10 }, false); line(4, 20, 20, 20);
         break;
-    case 9:   /* cheats: a bolt */
+    case 9:   /* [trophies] a cup */
+        trophy_cup(dl, c, size, col, false);
+        break;
+    case 10:  /* cheats: a bolt */
         poly({ 13, 2, 4, 14, 11, 14, 10, 22, 19, 10, 12, 10 }, true);
         break;
     default:  /* about: an "i" in a circle */
@@ -417,13 +443,75 @@ static std::string lowend_status(void)
     return s;
 }
 
+/* [up] What an upscaler can do for the frame rate right now, honestly: it only saves GPU work, and this
+ * port is usually held back by the CPU (the game's threads, the RSX thread), where a smaller picture
+ * changes nothing. The overlay's CPU sampler (cpu_want, also on while this page is open) says which. */
+static std::string up_fps_note()
+{
+#ifdef _WIN32
+    CpuSample cs; { std::lock_guard<std::mutex> g(s_cpu_lock); cs = s_cpu; }
+    if (cs.valid) {
+        const float top = cs.top_pct > cs.rsx_pct ? cs.top_pct : cs.rsx_pct;
+        if (top >= 85.0f)
+            return sfmt(" Your PC is CPU-limited now (busiest thread %.0f%%): a smaller render size will not add fps here.", top);
+        return " Fps can rise only if the graphics card is the limit.";
+    }
+#endif
+    return " It saves graphics card work only: no fps gain when the CPU is the limit.";
+}
+
 static void page_graphics(Rows& R)
 {
     { MRow& r = mrow_choice(R, "res", "Internal resolution", vs({ "720p", "1080p", "1440p", "4K" }), s_ui.scale,
                             [](int i) { s_ui.scale = i; apply_setting(V_RENDER_SCALE, kScale[i]); });
       const float rs = vk_postfx_render_scale();
       r.d("The game's resolution: what it is drawn at. Lower = faster, higher = sharper.").c(3).live(V_RENDER_SCALE)
-       .st(sfmt("Now %u x %u. A restart is needed to see a change.", (unsigned)(1280.0f * rs * vk_postfx_aspect_k() + 0.5f), (unsigned)(720.0f * rs + 0.5f))); }
+       .st(sfmt(ps3_setting_applier(kVar[V_RENDER_SCALE]) ? "Instant (a short reload). Now %u x %u." : "Now %u x %u. A restart is needed to see a change.",
+                (unsigned)(1280.0f * rs * vk_postfx_aspect_k() + 0.5f), (unsigned)(720.0f * rs + 0.5f))); }
+    /* [up] PS3RECOMP_UPSCALE_MODE (vk_upscale.inc) */
+    { MRow& r = mrow_choice(R, "upmode", "Upscaler quality", vs({ "Off", "DLAA / native (100%)", "Ultra Quality", "Quality", "Balanced", "Performance" }), s_ui.upmode,
+                            [](int i) { s_ui.upmode = i; apply_setting(V_UPSCALE_MODE, kUpMode[i]); });
+      const float rs = vk_postfx_render_scale();
+      const bool full = vk_postfx_upscale_mode() >= 100;   /* [dlaa] GitHub #147 */
+      r.d("Draws the game smaller than the window and upscales it. The HUD stays sharp. Saves graphics card work only. "
+          "Ultra Quality = 77% of the window, Quality 67%, Balanced 59%, Performance 50%. DLAA / native (100%) draws it at the "
+          "window's size and uses the Upscaler below only to smooth jagged edges (DLSS: DLAA); that costs some graphics card "
+          "time instead. Off = Internal resolution.").c(3).live(V_UPSCALE_MODE)
+       .st(std::string(ps3_setting_applier(kVar[V_UPSCALE_MODE]) ? "Instant (a short reload). " : "")
+           + (vk_postfx_split() ? sfmt(full ? "On: the game and the HUD at %u x %u, anti-aliased by the Upscaler below."
+                                            : "On: the game at %u x %u, the HUD at the window's size.",
+                                       (unsigned)(1280.0f * rs + 0.5f), (unsigned)(720.0f * rs + 0.5f))
+                                : std::string("Off now."))
+           + (vk_postfx_split() && !full ? up_fps_note() : std::string())
+           + (ps3_setting_applier(kVar[V_UPSCALE_MODE]) ? "" : " A restart is needed to see a change.")); }
+    /* [up] PS3RECOMP_UPSCALER: Auto (default) / FSR 1 / FSR 3.1 / DLSS (vk_upscale.inc, vk_ffxup.cpp + vk_fsr2.inc, vk_dlss.cpp) */
+    { MRow& r = mrow_choice(R, "uptech", "Upscaler", vs({ "Auto", "FSR 1", "FSR", "DLSS" }), s_ui.uptech,
+                            [](int i) { s_ui.uptech = i; apply_setting(V_UPSCALER, kUpTech[i]); });
+      const int ds = vk_dlss_state();
+      const int now = vk_postfx_upscaler();
+      const int is_auto = vk_postfx_upscaler_setting() == 3;
+      /* the temporal FSR in use: AMD's provider name once it ran ("FSR 3.1.6", "FSR 4.1.2"), else the port's FSR 2.2 */
+      const char* fv = vk_ffxup_version();
+      const std::string fsr = fv ? std::string("AMD ") + fv : vk_ffxup_ready() ? std::string("AMD FSR 3.1") : std::string("FSR 2.2");
+      const char* rs_ = ps3_setting_applier(kVar[V_UPSCALER]) ? "" : " A restart is needed to see a change.";   /* [live] */
+      std::string st;
+      /* [dlaa] at 100% the temporal ones are anti-aliasing only, and FSR 1 has nothing to enlarge */
+      const bool full = vk_postfx_split() && vk_postfx_upscale_mode() >= 100;
+      const std::string f1 = full ? "Now: FSR 1, which has nothing to do at 100% (the same picture as Off): pick " + fsr + " or DLSS to smooth edges."
+                                  : std::string("Now: FSR 1.");
+      if (!vk_postfx_split()) st = std::string("Turn on Upscaler quality to use it.") + rs_;
+      else if (is_auto) st = (now == 2 ? std::string(full ? "Auto picked DLAA (DLSS at 100%, NVIDIA RTX)." : "Auto picked DLSS (NVIDIA RTX).")
+                                       : "Auto picked " + fsr + (full ? " at 100% (native anti-aliasing)" : "") + " (no DLSS on this graphics card).") + rs_;
+      else if (now == 2 && ds == 2) st = std::string(full ? "Now: DLAA (DLSS at 100%, NVIDIA), experimental." : "Now: DLSS (NVIDIA), experimental.") + rs_;
+      else if (now == 2 && ds == 0) st = "DLSS is not in this build. " + f1;
+      else if (now == 2) st = "DLSS needs an NVIDIA RTX graphics card and a recent driver. " + f1;
+      else st = (now == 1 ? "Now: " + fsr + (full ? " at 100% (native anti-aliasing)." : ".") : f1) + rs_;
+      if (!*rs_) st = "Instant. " + st;
+      r.d("How the smaller picture is enlarged. Auto (default): DLSS on NVIDIA RTX cards, else FSR. FSR 1: steady, any GPU. FSR and DLSS (DLSS on NVIDIA RTX): "
+          "sharper when the view is still, but the game has no motion data for people and effects, so those can look rougher "
+          "or trail a little while they move. None of them adds fps when the CPU is the limit. At DLAA / native (100%), FSR and "
+          "DLSS (then DLAA) only smooth jagged edges; FSR 1 does nothing there.")
+       .c(3).live(V_UPSCALER).off(s_ui.upmode == 0).st(st); }
     /* [aa] feat/aa: one choice for post AA + MSAA, and the thin-lines switch (vk_overlay_aa.inc) */
     { const int a = aa_choice_get();
       MRow& r = mrow_choice(R, "aa", "Anti-aliasing", vs(kAaChoiceName, AA_CHOICES), a, [](int i) { aa_choice_set(i); });
@@ -451,11 +539,37 @@ static void page_graphics(Rows& R)
           s_ui.mesh_trim = i; apply_setting(V_MESH_TRIM, i == 1 ? "0" : "1"); apply_setting(V_EDGE_VP, i == 2 ? "0" : "1"); })
           .d("Skips triangles too small to see.").c(2).live(V_MESH_TRIM).var(V_EDGE_VP).off(slot < 0)
           .st(slot < 0 ? "Not in this build (no tools/spu_patches.txt in its lift)." : s_ui.mesh_trim == 2 ? "Leaves holes above 720p." : "", slot < 0 || s_ui.mesh_trim == 2); }
+    /* (deck) the far shadow cascade's small-object cut (job 210's view block, K.y; natives/spu/job210_native.c) */
+    mrow_choice(R, "shlod", "Far shadow detail", vs({ "Full", "Reduced" }), s_ui.shadow_lod, [](int i) {
+        s_ui.shadow_lod = i; apply_setting(V_SHADOW_LOD, i ? "20" : "1"); })
+        .d("Reduced: small far objects cast no distant shadow (graphics thread ~12% lighter).").c(0).live(V_SHADOW_LOD);
+    /* [lod] the game's level-of-detail distances (the title's cheats.cpp; GitHub #42) */
+    { const bool have = ps3_setting_applier(kVar[V_DETAIL]) != NULL;
+      MRow& r = mrow_choice(R, "detail", "Detail distance", vs({ "Low", "Normal", "High", "Ultra" }), s_ui.detail,
+                            [](int i) { s_ui.detail = i; apply_setting(V_DETAIL, kDetail[i]); });
+      if (s_ui.detail < 0) { const char* e = getenv(kVar[V_DETAIL]); r.vtext = e ? e : "?"; }
+      r.d("Sharper objects further away.").c(s_ui.detail >= 3 ? 3 : s_ui.detail == 2 ? 2 : s_ui.detail == 0 ? 0 : 1).live(V_DETAIL).off(!have)
+       .st(have ? "High and Ultra cost fps. Low helps slow PCs." : "Not in this build (its lift has no camera hooks).", !have)
+       .nt("The far skyline does not change."); }
     mrow_choice(R, "dof", "Depth of field", vs({ "On", "Cutscenes", "Off" }), s_ui.dof, [](int i) { s_ui.dof = i; apply_setting(V_DOF, kDof[i]); })
         .d("The game's background blur.").c(1).live(V_DOF)
         .st(s_ui.dof == 1 && !s_census && !ps3_title_view_provided() ? "No game camera yet: off everywhere until you play." : "");
     mrow_toggle(R, "edge", "Edge blur", s_ui.edge_blur, [](bool on) { s_ui.edge_blur = on; apply_setting(V_EDGE_BLUR, on ? "1" : "0"); })
         .d("The game's soft screen edges.").c(0).live(V_EDGE_BLUR);
+    /* (hdtex) the HD texture pack (rsx_hdtex.c; work/maps/pc-port-design.md 7.9): a separate download in <port>\hdtex.
+     * The sign says what this PC can do; the toggle works either way. */
+    { unsigned use = 0, bud = 0, card = 0;
+      if (!s_census) rsx_vk_vram_now(&use, &bud, &card);
+      char why[256];
+      const int v = rsx_hdtex_verdict(card, s_le_integrated, why, sizeof why);
+      unsigned made = 0, queued = 0, files = 0; unsigned long long disk = 0;
+      rsx_hdtex_stats(&made, &queued, &files, &disk);
+      MRow& r = mrow_toggle(R, "hdtex", "HD texture pack", s_ui.hdtex,
+                            [](bool on) { s_ui.hdtex = on; apply_setting(V_HDTEX, on ? "1" : "0"); });
+      r.d("Sharper, more detailed textures from the HD pack (a separate download into the hdtex folder).").c(1).live(V_HDTEX)
+       .st(files ? sfmt("This PC: %s Pack: %u textures, up to %u px a side here.", why, files, rsx_hdtex_max_side())
+                 : sfmt("This PC: %s The pack is not installed (put it in the hdtex folder).", why), v == 0 || !files)
+       .nt("Smaller video cards load each texture at a lower size from the same pack."); }
 }
 
 /* ---- Audio: volume and the languages (the lists are this disc's) ---- */
@@ -568,6 +682,25 @@ static void page_controls(Rows& R)
       mrow_slider(R, "aim", "Aiming sensitivity", aim * 100.0f, 10.0f, 500.0f, 10.0f, sfmt("%.0f%%", aim * 100.0f), [](float v) {
           cellPad_host_set_mouse_aim_sens(v / 100.0f); char b[16]; snprintf(b, sizeof b, "%.2f", v / 100.0f); extra_set("PS3_MOUSE_AIM_SENS", b); })
           .d("Camera speed while aiming (Direct).").c(0).ex("PS3_MOUSE_AIM_SENS").off(!pick); }
+    /* [map] the World Map's panning (cheats.cpp: the title scales the stick its map script reads; the alternate
+     * mode gives the map the mouse and wheel, cellPad_host_map_claim) */
+    { auto pct = [](const char* var) { const char* e = getenv(var); float v = e && e[0] ? (float)atof(e) * 100.0f : 100.0f;
+                                       return v < 5.0f ? 5.0f : v > 400.0f ? 400.0f : v; };
+      auto put = [](const char* var, float v) { char b[16]; snprintf(b, sizeof b, "%.2f", v / 100.0f); ps3_setting_apply(var, b); extra_set(var, b); };
+      const bool have = ps3_setting_applier("PS3_MAP_SPEED") != NULL, have_alt = ps3_setting_applier("PS3_MAP_ALT_MK") != NULL;
+      const char* ea = getenv("PS3_MAP_ALT_MK");
+      const bool alt = ea && ea[0] == '1';
+      const float mp = pct("PS3_MAP_SPEED"), mk = pct("PS3_MAP_KEY_SPEED"), mm = pct("PS3_MAP_MOUSE_SPEED");
+      mrow_slider(R, "mapspd", "Map speed (controller)", mp, 5.0f, 400.0f, 5.0f, sfmt("%.0f%%", mp), [put](float v) { put("PS3_MAP_SPEED", v); })
+          .d("How fast the World Map pans with a controller's stick. 100% is the game's.").c(0).ex("PS3_MAP_SPEED").off(!have)
+          .st(have ? "" : "This build of the game has no map speed.", !have);
+      mrow_slider(R, "mapkey", "Map speed (WASD)", mk, 5.0f, 400.0f, 5.0f, sfmt("%.0f%%", mk), [put](float v) { put("PS3_MAP_KEY_SPEED", v); })
+          .d("How fast the World Map pans with the movement keys. Hold Shift for double speed.").c(0).ex("PS3_MAP_KEY_SPEED").off(!have);
+      mrow_toggle(R, "mapalt", "Alternate Mouse & Keyboard Map Panning", alt, [](bool on) {
+          ps3_setting_apply("PS3_MAP_ALT_MK", on ? "1" : "0"); extra_set("PS3_MAP_ALT_MK", on ? "1" : "0"); })
+          .d("On the World Map: the mouse and WASD pan, the scroll wheel zooms.").c(0).ex("PS3_MAP_ALT_MK").off(!have_alt);
+      mrow_slider(R, "mapmouse", "Map speed (mouse)", mm, 5.0f, 400.0f, 5.0f, sfmt("%.0f%%", mm), [put](float v) { put("PS3_MAP_MOUSE_SPEED", v); })
+          .d("How fast the World Map pans with the mouse (alternate panning).").c(0).ex("PS3_MAP_MOUSE_SPEED").off(!have_alt || !alt).ind(); }
     { char path[600] = "";
       if (!s_census) cellPad_host_input_map_path(path, sizeof path);
       mrow_action(R, "remap", "Buttons and keys", "Remap", [] { s_sub_want = SUB_REMAP; })
@@ -667,6 +800,12 @@ static void page_effects(Rows& R)
       mrow_choice(R, "glow", "Glow and blur", vs({ "PS3 smooth", "PS3", "Render res" }), cur, [](int i) { fx_set("PS3RECOMP_FX_GLOW", kVal[i]); })
           .d("Bloom around lights and powers.").c(1).ex("PS3RECOMP_FX_GLOW").cm(CMP_F3).off(cmp)
           .st(cmp ? "Showing the PS3 look: press F3 for yours." : "", cmp); }
+    { static const char* const kVal[] = { "0", "1" };   /* (dofres) */
+      const char* e = getenv("PS3RECOMP_DOF_RES");
+      const int cur = e && (!strcmp(e, "1") || !strcmp(e, "render") || !strcmp(e, "full")) ? 1 : 0;
+      mrow_choice(R, "dofres", "Depth of field resolution", vs({ "PS3", "Render res" }), cur, [](int i) { fx_set("PS3RECOMP_DOF_RES", kVal[i]); })
+          .d("The background blur's own pictures. Render res: smooth, not blocky.").c(1).ex("PS3RECOMP_DOF_RES").cm(CMP_F3).off(cmp)
+          .st(cmp ? "Showing the PS3 look: press F3 for yours." : "", cmp); }
 }
 
 /* the zip installs' report, once per new one (a new mod may be in the list: the pictures again) */
@@ -731,11 +870,12 @@ static void page_mods(Rows& R)
         const bool who = m.author[0] && strcmp(m.author, "unknown");
         std::string by = sfmt("%s%s%s%s", ver ? "v" : "", ver ? m.version : "", who ? (ver ? " by " : "By ") : "", who ? m.author : "");
         const bool good = m.active && m.on && m.next;
-        const bool bad = !m.for_game || !strncmp(m.status, "Not used", 8) || (m.on && !m.next);
+        const bool bad = !m.for_game || !strncmp(m.status, "Not used", 8) || (m.on && !m.next && !m.live);
         MRow& r = mrow_toggle(R, ("mod:" + std::string(m.folder)).c_str(), m.name, m.on != 0, [i](bool on) { ps3_game_mods_set_on(i, on ? 1 : 0); });
         r.d(by.empty() ? sfmt("Folder: %s", m.folder) : by).st(m.status, bad).off(!m.for_game)
-         .wh((m.on != 0) != (m.active != 0) ? WH_PENDING : WH_RESTART);
-        r.nt(sfmt("%d file(s), %d texture patch(es), %d xpps patch(es)%s", m.n_files, m.n_tex, m.n_xpps, good ? ", in use now" : ""));
+         .wh(m.live ? WH_INSTANT : (m.on != 0) != (m.active != 0) ? WH_PENDING : WH_RESTART);
+        if (m.live) r.nt(sfmt("Live mod: %d texture patch(es), %d xpps patch(es), on and off at once", m.n_tex, m.n_xpps));
+        else r.nt(sfmt("%d file(s), %d texture patch(es), %d xpps patch(es)%s", m.n_files, m.n_tex, m.n_xpps, good ? ", in use now" : ""));
         r.pic = pic_for(i, m);
         if (m.clash && m.on)
             mrow_action(R, ("prefer:" + std::string(m.folder)).c_str(), "Use this one instead", "Use", [i] { ps3_game_mods_prefer(i); })
@@ -971,12 +1111,29 @@ static void page_about(Rows& R)
       if (s_upd_have) snprintf(ver, sizeof ver, "%s", s_upd.installed); }
     mrow_info(R, "port", "inFAMOUS 2 PC port", ver);
     mrow_info(R, "by", "by Sami Enazi");
+    /* NVIDIA's DLSS SDK license (7.1 b): attribute the DLSS SDK in the application's about box */
+    mrow_info(R, "dlss", "Uses NVIDIA DLSS", "DLSS and DLAA on NVIDIA RTX cards");
+    mrow_info(R, "fsr", "Uses AMD FidelityFX FSR", "FSR 3.1 / 4 upscaling on any graphics card");
     mrow_action(R, "page", "Project page", "Open", [] { about_open_url(ABOUT_PROJECT_URL); })
         .d("Opens in your browser.").st(std::string(ABOUT_PROJECT_URL).substr(8));
     if (!f.support_url.empty()) {
         const std::string url = f.support_url;
         mrow_action(R, "support", "Support the developer", "Open", [url] { about_open_url(url); })
             .d("Opens in your browser.").st(url.substr(8));
+    }
+    {   /* [discord] Rich Presence (libs/misc/ps3_discord.c): PS3_DISCORD, live */
+        const char* e = getenv("PS3_DISCORD");
+        const bool on = !(e && e[0] == '0' && !e[1]);
+        const int ds = ps3_discord_state();
+        MRow& r = mrow_toggle(R, "discord", "Show on Discord", on, [](bool v) { fx_set("PS3_DISCORD", v ? "1" : "0"); });
+        r.d("Your Discord friends see the game, your karma and the time played.").ex("PS3_DISCORD");
+        switch (ds) {
+        case PS3_DISCORD_NO_APP:  r.st("Not in this build (it has no Discord application).", true).off(true); break;
+        case PS3_DISCORD_SHOWING: r.st("Now: your Discord profile shows the game."); break;
+        case PS3_DISCORD_WAITING: r.st(on ? "Now: Discord is not running. The port looks for it every 15 seconds." : "Off."); break;
+        case PS3_DISCORD_REFUSED: r.st("Discord refused this build's application ID.", true); break;
+        default:                  r.st(on ? "Starting..." : "Off."); break;
+        }
     }
     if (f.supporters.empty()) {
         mrow_head(R, "#sup", "Supporters");
@@ -993,16 +1150,138 @@ static void page_about(Rows& R)
     }
 }
 
+/* [trophies] the game's trophies from the player's own TROPHY.TRP (ps3_trophy_ui.h): the
+ * progress, each grade's count, a filter, then the unlocked ones (newest first) and the locked
+ * ones (the pack's order). A secret trophy keeps its name and description hidden until it is
+ * unlocked (unless "Show secret trophies"). The card: its icon, description, grade, when. */
+static int  s_tro_filter;          /* 0 all, 1 unlocked, 2 locked (this session) */
+static bool s_tro_reveal;
+static void page_trophies(Rows& R)
+{
+    char title[128] = "";
+    const int n = ps3_trophy_ui_count(title, sizeof title);
+    if (n <= 0) {
+        mrow_info(R, "none", "No trophies yet").d("The trophy list shows once the game has started.")
+            .st("It is read from the game's own files (TROPHY.TRP).");
+        return;
+    }
+    std::vector<ps3_trophy_info> v;
+    v.reserve((size_t)n);
+    int got = 0, pts = 0, pts_got = 0, secret = 0;
+    int g[8] = { 0 };
+    for (int i = 0; i < n; i++) {
+        ps3_trophy_info t;
+        if (!ps3_trophy_ui_at(i, &t)) continue;
+        v.push_back(t);
+        const int k = t.grade == 'P' ? 0 : t.grade == 'G' ? 1 : t.grade == 'S' ? 2 : 3;
+        g[k * 2 + 1]++;
+        pts += trophy_points(t.grade);
+        if (t.unlocked) { got++; g[k * 2]++; pts_got += trophy_points(t.grade); }
+        if (t.hidden && !t.unlocked) secret++;
+    }
+    const int pct = pts ? pts_got * 100 / pts : 0;
+    mrow_info(R, "progress", title[0] ? title : "Progress", sfmt("%d of %d  \xC2\xB7  %d%%", got, (int)v.size(), pct))
+        .d(sfmt("You have %d of the game's %d trophies.", got, (int)v.size()))
+        .st("The percentage counts trophy points, as the PS3 did: Bronze 15, Silver 30, Gold 90, Platinum 180.");
+    { MRow& r = mrow_info(R, "grades", "");
+      r.grades_row = true;
+      memcpy(r.grades, g, sizeof g);
+      r.d("Unlocked of each grade.");
+      if (g[1]) r.st("The Platinum comes with every other trophy."); }
+    mrow_choice(R, "show", "Show", vs({ "All", "Unlocked", "Locked" }), s_tro_filter, [](int i) { s_tro_filter = i; })
+        .d("Which trophies the list shows.").wh(WH_NONE);
+    if (secret || s_tro_reveal)
+        mrow_toggle(R, "reveal", "Show secret trophies", s_tro_reveal, [](bool on) { s_tro_reveal = on; })
+            .d("Secret trophies can spoil the story.")
+            .st(sfmt("%d still locked: off keeps them hidden until you earn them.", secret))
+            .wh(WH_NONE);
+    auto add = [&](const ps3_trophy_info& t) {
+        const bool masked = t.hidden && !t.unlocked && !s_tro_reveal;
+        const std::string id = sfmt("tro:%d", t.id);
+        MRow& r = mrow_info(R, id.c_str(), masked ? "Secret trophy" : t.name,
+                            t.unlocked ? trophy_when(t.unix_time, false) : std::string());
+        r.badge = masked ? '?' : t.grade;
+        r.badge_lit = t.unlocked != 0;
+        r.d(masked ? "Earn it to see what it is." : t.detail);
+        std::string st = masked ? std::string("Secret") : std::string(trophy_grade_name(t.grade));
+        if (t.unlocked) { const std::string w = trophy_when(t.unix_time, true); st += w.empty() ? "  \xC2\xB7  Unlocked" : "  \xC2\xB7  Unlocked " + w; }
+        else st += "  \xC2\xB7  Locked";
+        r.st(st);
+        if (!masked && id == s_fkey) r.pic = trophy_icon(t.id, NULL);   /* the focused one's icon on the card */
+    };
+    if (s_tro_filter != 2) {
+        std::vector<const ps3_trophy_info*> u;
+        for (const auto& t : v) if (t.unlocked) u.push_back(&t);
+        std::stable_sort(u.begin(), u.end(), [](const ps3_trophy_info* x, const ps3_trophy_info* y) { return x->unix_time > y->unix_time; });
+        mrow_head(R, "#got", sfmt("Unlocked  %d", (int)u.size()));
+        if (u.empty()) mrow_info(R, "got:none", "None yet").d("Your trophies show here as you earn them.").compact = true;
+        for (const auto* t : u) add(*t);
+    }
+    if (s_tro_filter != 1) {
+        mrow_head(R, "#locked", sfmt("Locked  %d", (int)v.size() - got));
+        if (got == (int)v.size()) mrow_info(R, "locked:none", "Every trophy is yours").d("Well done.").compact = true;
+        for (const auto& t : v) if (!t.unlocked) add(t);
+    }
+}
+
 typedef void (*PageFn)(Rows&);
 static const PageFn kPageFn[TAB_ABOUT + 1] = { page_display, page_graphics, page_audio, page_controls, page_hud,
-                                               page_lighting, page_effects, page_mods, page_update, page_cheats, page_about };
+                                               page_lighting, page_effects, page_mods, page_update, page_trophies, page_cheats, page_about };
 
 /* The settings outside kVar that a page row must show (census). */
 static const char* const kMenuExtras[] = {
     "PS3RECOMP_SOFT_SHADOWS", "PS3RECOMP_SSAO", "PS3RECOMP_SSAO_STRENGTH", "PS3RECOMP_LIGHT_DITHER",
     "PS3RECOMP_TONE_SHADOWS", "PS3RECOMP_TONE_MIDTONES", "PS3RECOMP_TONE_HIGHLIGHTS", "PS3RECOMP_CLARITY",
-    "PS3RECOMP_FX_RES", "PS3RECOMP_FX_GLOW", "PS3_MOUSE_MODE", "PS3_MOUSE_SENS", "PS3_MOUSE_AIM_SENS",
+    "PS3RECOMP_FX_RES", "PS3RECOMP_FX_GLOW", "PS3RECOMP_DOF_RES", "PS3_MOUSE_MODE", "PS3_MOUSE_SENS", "PS3_MOUSE_AIM_SENS",
     "PS3_MODS", "PS3_MODS_DUMP", "PS3_UPDATE_CHECK", "PS3RECOMP_SHADOW_RES" };
+
+/* [menu-g] A group's rows (kGroups, vk_overlay.cpp): from its page (and a second page under a heading). */
+static bool id_listed(const char* list, const std::string& id)
+{
+    for (const char* p = list; p && *p;) {
+        const char* e = strchr(p, ',');
+        const size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (id.size() == len && !id.compare(0, len, p, len)) return true;
+        p = e ? e + 1 : NULL;
+    }
+    return false;
+}
+static bool grp_takes(const char* spec, int page, const std::string& id)
+{
+    if (!spec) return true;
+    if (spec[0] == '-') return !id_listed(spec + 1, id);
+    if (spec[0] == '*') {   /* what no other group of this page lists */
+        for (int g = 0; g < N_GROUPS; g++) {
+            const MGroup& G = kGroups[g];
+            if (G.page == page && G.ids && G.ids[0] != '-' && G.ids[0] != '*' && id_listed(G.ids, id)) return false;
+            if (G.page2 == page && G.ids2 && G.ids2[0] != '-' && G.ids2[0] != '*' && id_listed(G.ids2, id)) return false;
+        }
+        return true;
+    }
+    return id_listed(spec, id);
+}
+static void group_rows(int t, Rows& R)
+{
+    const MGroup& G = grp(t);
+    { Rows A; kPageFn[G.page](A);
+      if (G.ids && G.ids[0] != '-' && G.ids[0] != '*') {   /* in the order the group lists them */
+          for (const char* p = G.ids; p && *p;) {
+              const char* e = strchr(p, ',');
+              const std::string id(p, e ? (size_t)(e - p) : strlen(p));
+              for (MRow& r : A) if (r.id == id) { R.push_back(std::move(r)); break; }
+              p = e ? e + 1 : NULL;
+          }
+      } else for (MRow& r : A) if (grp_takes(G.ids, G.page, r.id)) R.push_back(std::move(r)); }
+    if (G.page2 >= 0) {
+        Rows B; kPageFn[G.page2](B);
+        bool head = false;
+        for (MRow& r : B) {
+            if (!grp_takes(G.ids2, G.page2, r.id)) continue;
+            if (!head && !R.empty() && r.kind != RK_HEAD) { mrow_head(R, "#page2", G.page2 == 4 ? "Performance HUD" : kTabName[G.page2]); head = true; }
+            R.push_back(std::move(r));
+        }
+    }
+}
 
 /* Every page built once: a loud warning for any setting without a row; the startup line. */
 static void menu_census(void)
@@ -1010,13 +1289,19 @@ static void menu_census(void)
     s_census = true;
     s_census_vars = 0;
     std::vector<std::string> extras;
+    int missing = 0;
     char counts[256] = "";
     int total = 0;
     for (int t = 0; t < TAB_CHEATS; t++) {
+        if (t == TAB_TROPHIES) continue;   /* a list, no settings */
         Rows R;
         kPageFn[t](R);
         int k = 0;
         for (const MRow& r : R) {
+            bool shown = r.kind == RK_HEAD;   /* [menu-g] a row no group shows is a setting the player cannot reach */
+            for (int g = 0; g < N_GROUPS && !shown; g++)
+                shown = (kGroups[g].page == t && grp_takes(kGroups[g].ids, t, r.id)) || (kGroups[g].page2 == t && grp_takes(kGroups[g].ids2, t, r.id));
+            if (!shown) { fprintf(stderr, "[overlay] !!!!!!!! WARNING: the row %s/%s (%s) is in NO GROUP of the menu (kGroups) !!!!!!!!\n", kTabName[t], r.id.c_str(), r.label.c_str()); missing++; }
             s_census_vars |= r.vars;
             if (r.extra) extras.push_back(r.extra);
             if (r.kind != RK_HEAD) k++;
@@ -1026,7 +1311,6 @@ static void menu_census(void)
         snprintf(counts + l, sizeof counts - l, "%s%s %d", t ? ", " : "", kTabName[t], k);
     }
     s_census = false;
-    int missing = 0;
     for (int v = 0; v < V_N; v++)
         if (!(s_census_vars >> v & 1ull)) {
             fprintf(stderr, "[overlay] !!!!!!!! WARNING: the setting %s has NO ROW in the F2 menu (vk_overlay_menu.inc) -- "
@@ -1077,7 +1361,7 @@ static bool nav_ok(void)
 static void op(std::function<void()> f) { s_ops.push_back(std::move(f)); }
 static void log_change(const MRow& r, const char* what)
 {
-    fprintf(stderr, "[overlay] menu: %s/%s (%s) %s\n", kTabName[tab_page(s_tab)], r.id.c_str(), r.label.c_str(), what);
+    fprintf(stderr, "[overlay] menu: %s/%s (%s) %s\n", grp(s_tab).name, r.id.c_str(), r.label.c_str(), what);
 }
 /* a row's value moved by -1 / +1 (left / right), or Cross / a click on it (dir 0) */
 static void row_step(const MRow& r, int dir)
@@ -1128,8 +1412,8 @@ static void slider_to(const MRow& r, float v)
 static bool focusable(const MRow& r) { return r.kind != RK_HEAD; }
 
 /* ---- layout (720-line units) ------------------------------------------------------ */
-enum { L_PANEL = 780, L_RAILX = 24, L_RAILY = 84, L_RAILB = 44, L_RAILGAP = 6, L_COLX = 100, L_COLW = 560,
-       L_TOP = 26, L_BOTTOM = 22, L_ROWH = 50, L_ROWGAP = 2, L_HEADH = 30, L_LISTH = 34, L_CARDW = 360, L_CARDM = 26 };
+enum { L_PANEL = 900, L_GRPX = 22, L_GRPY = 92, L_GRPW = 204, L_GRPH = 36, L_COLX = 248, L_COLW = 600,
+       L_TOP = 26, L_BOTTOM = 22, L_ROWH = 52, L_ROWGAP = 2, L_HEADH = 32, L_LISTH = 36, L_CARDW = 360, L_CARDM = 26 };
 static float row_h(const MRow& r) { return S(r.kind == RK_HEAD ? L_HEADH : r.compact ? L_LISTH : L_ROWH); }
 
 struct Card {
@@ -1160,7 +1444,7 @@ static float draw_card(ImDrawList* dl, const Card& cd, float W, float H, bool sh
 {
     const float cw = S(L_CARDW), pad_x = S(20), pad_y = S(18), inner = cw - 2 * pad_x;
     float x = W - S(L_CARDM) - cw;
-    const float minx = S(L_COLX + L_COLW + 20);
+    const float minx = S(L_COLX + L_COLW + 24);
     if (x < minx && W - S(L_CARDM) - minx >= S(240)) x = minx;
     const float w = W - S(L_CARDM) - x, iw = w - 2 * pad_x;
     (void)inner;
@@ -1171,9 +1455,9 @@ static float draw_card(ImDrawList* dl, const Card& cd, float W, float H, bool sh
         const float s = s1 < s2 ? s1 : s2;
         pic_sz = ImVec2((float)cd.pic->Width * s, (float)cd.pic->Height * s);
     }
-    const float desc_h = cd.desc.empty() ? 0.0f : f_reg()->CalcTextSizeA(S(14), FLT_MAX, iw, cd.desc.c_str()).y;
-    const float st_h = cd.status.empty() ? 0.0f : f_reg()->CalcTextSizeA(S(12.5f), FLT_MAX, iw, cd.status.c_str()).y;
-    const float nt_h = cd.note.empty() ? 0.0f : f_reg()->CalcTextSizeA(S(12.5f), FLT_MAX, iw, cd.note.c_str()).y;
+    const float desc_h = cd.desc.empty() ? 0.0f : f_reg()->CalcTextSizeA(S(16), FLT_MAX, iw, cd.desc.c_str()).y;
+    const float st_h = cd.status.empty() ? 0.0f : f_reg()->CalcTextSizeA(S(14), FLT_MAX, iw, cd.status.c_str()).y;
+    const float nt_h = cd.note.empty() ? 0.0f : f_reg()->CalcTextSizeA(S(14), FLT_MAX, iw, cd.note.c_str()).y;
     float h = pad_y * 2 + S(24);
     if (cd.pic) h += pic_sz.y + S(10);
     if (desc_h > 0) h += S(10) + desc_h;
@@ -1198,9 +1482,9 @@ static float draw_card(ImDrawList* dl, const Card& cd, float W, float H, bool sh
       if (tw0 <= room) txt_cond(dl, 24, ImVec2(cx, y), C_TEXT, cd.title.c_str());
       else txt_cond(dl, 24, ImVec2(cx, y), C_TEXT, cd.title.c_str(), 0.84f * room / tw0 > 0.6f ? 0.84f * room / tw0 : 0.6f); }
     y += S(24);
-    if (desc_h > 0) { y += S(10); dl->AddText(f_reg(), S(14), ImVec2(cx, y), C_DESC, cd.desc.c_str(), NULL, iw); y += desc_h; }
-    if (st_h > 0) { y += S(6); dl->AddText(f_reg(), S(12.5f), ImVec2(cx, y), cd.warn ? C_AMBER : C_MUTED2, cd.status.c_str(), NULL, iw); y += st_h; }
-    if (nt_h > 0) { y += S(4); dl->AddText(f_reg(), S(12.5f), ImVec2(cx, y), C_MUTED2, cd.note.c_str(), NULL, iw); y += nt_h; }
+    if (desc_h > 0) { y += S(10); dl->AddText(f_reg(), S(16), ImVec2(cx, y), C_DESC, cd.desc.c_str(), NULL, iw); y += desc_h; }
+    if (st_h > 0) { y += S(6); dl->AddText(f_reg(), S(14), ImVec2(cx, y), cd.warn ? C_AMBER : C_MUTED2, cd.status.c_str(), NULL, iw); y += st_h; }
+    if (nt_h > 0) { y += S(4); dl->AddText(f_reg(), S(14), ImVec2(cx, y), C_MUTED2, cd.note.c_str(), NULL, iw); y += nt_h; }
     if (cd.cost >= 0) {
         y += S(10);
         txt(dl, f_reg(), 12, ImVec2(cx, y), C_MUTED2, "GPU cost");
@@ -1264,11 +1548,12 @@ static void draw_row(ImDrawList* dl, const MRow& r, ImVec2 a, ImVec2 b, bool foc
         txt_spaced(dl, f_semi(), 12, ImVec2(a.x + S(16), y), r.head_col ? r.head_col : C_MUTED, r.label.c_str(), 1.5f);
         return;
     }
-    if (focus) rect(dl, a, b, rgba(255, 255, 255, 0.07f), 8);
+    if (focus) { rect(dl, a, b, rgba(255, 255, 255, 0.10f), 8); rect(dl, ImVec2(a.x, a.y + S(10)), ImVec2(a.x + S(3), b.y - S(10)), acc(), 2); }   /* [menu-g] clearer */
     else if (mouse && hov(a, b)) rect(dl, a, b, rgba(255, 255, 255, 0.035f), 8);
     const float cy = (a.y + b.y) * 0.5f;
-    const float lx = a.x + S(16) + (r.indent ? S(20) : 0.0f);
-    const float lpx = r.indent ? 15.0f : 16.0f;
+    float lx = a.x + S(16) + (r.indent ? S(20) : 0.0f);
+    if (r.badge) { trophy_badge(dl, ImVec2(lx + S(14), (a.y + b.y) * 0.5f), S(14), r.badge, r.badge_lit, 1.0f); lx += S(38); }   /* [trophies] */
+    const float lpx = r.indent ? 17.0f : 18.0f;   /* [menu-g] bigger */
     float right = b.x - S(6);
     /* what the controls take on the right, so the label can be fitted */
     float ctl_w = S(208);
@@ -1278,7 +1563,7 @@ static void draw_row(ImDrawList* dl, const MRow& r, ImVec2 a, ImVec2 b, bool foc
                                           (!r.has_amount && !r.vtext.empty() ? tw(f_semi(), 14, r.vtext.c_str()) + S(12) : 0.0f);
     const float lab_w = right - ctl_w - S(12) - lx;
     float lab_end = lx;
-    { const ImU32 lc = dim(focus ? IM_COL32_WHITE : C_LABEL, d);
+    { const ImU32 lc = dim(focus ? IM_COL32_WHITE : r.badge && !r.badge_lit ? C_MUTED2 : C_LABEL, d);
       const float w = tw(f_reg(), lpx, r.label.c_str());
       txt_fit(dl, f_reg(), lpx, ImVec2(lx, cy - S(lpx) * 0.62f), lc, r.label.c_str(), lab_w - (r.save_tag ? S(46) : 0.0f));
       lab_end = lx + (w < lab_w ? w : lab_w); }
@@ -1290,19 +1575,19 @@ static void draw_row(ImDrawList* dl, const MRow& r, ImVec2 a, ImVec2 b, bool foc
     const bool click = mouse && !d && ImGui::IsMouseClicked(0);
     auto choice_block = [&](float bx, const std::string& val, int cur, int n, bool arrows) {
         /* "<  value  >" with the place in the list under it */
-        const ImU32 ac = dim(C_MUTED2, d);
+        const ImU32 ac = dim(focus ? C_TEXT : C_LABEL, d);   /* [menu-g] brighter arrows */
         const ImVec2 pa(bx, cy - S(15)), pb(bx + S(30), cy + S(15));
         const ImVec2 na(bx + S(178), cy - S(15)), nb(bx + S(208), cy + S(15));
         if (arrows) {
             const bool hp = mouse && hov(pa, pb), hn = mouse && hov(na, nb);
-            txt(dl, f_reg(), 20, ImVec2(bx + S(10), cy - S(14)), hp && !d ? C_TEXT : ac, "\xE2\x80\xB9");
-            txt(dl, f_reg(), 20, ImVec2(bx + S(188), cy - S(14)), hn && !d ? C_TEXT : ac, "\xE2\x80\xBA");
+            txt(dl, f_semi(), 28, ImVec2(bx + S(8), cy - S(19)), hp && !d ? acc() : ac, "\xE2\x80\xB9");
+            txt(dl, f_semi(), 28, ImVec2(bx + S(186), cy - S(19)), hn && !d ? acc() : ac, "\xE2\x80\xBA");
             if (click && hp) row_step(r, -1);
             else if (click && hn) row_step(r, 1);
         }
         const float vx = bx + S(34), vw = S(140);
         const bool pips = n > 1;
-        txt_fit(dl, f_semi(), 15, ImVec2(vx, cy - S(pips ? 13 : 9)), dim(focus ? acc() : C_TEXT, d), val.c_str(), vw, 0.5f);
+        txt_fit(dl, f_semi(), 17, ImVec2(vx, cy - S(pips ? 14 : 10)), dim(focus ? acc() : C_TEXT, d), val.c_str(), vw, 0.5f);
         if (pips) {
             const float py = cy + S(8);
             if (n <= 8) {
@@ -1343,7 +1628,7 @@ static void draw_row(ImDrawList* dl, const MRow& r, ImVec2 a, ImVec2 b, bool foc
         if (r.bipolar) dl->AddLine(ImVec2(zx, cy - S(6)), ImVec2(zx, cy + S(6)), dim(C_MUTED, d), S(1));
         dl->AddCircleFilled(ImVec2(kx, cy), S(focus ? 8 : 7), dim(IM_COL32_WHITE, d));
         if (focus && !d) dl->AddCircle(ImVec2(kx, cy), S(10), acc(0.8f), 20, S(1.5f));
-        txt_fit(dl, f_semi(), 15, ImVec2(right - S(50), cy - S(9)), dim(focus ? acc() : C_TEXT, d), r.vtext.c_str(), S(50), 1.0f);
+        txt_fit(dl, f_semi(), 17, ImVec2(right - S(52), cy - S(10)), dim(focus ? acc() : C_TEXT, d), r.vtext.c_str(), S(52), 1.0f);
         if (click && hov(ImVec2(tx0 - S(8), cy - S(14)), ImVec2(tx1 + S(8), cy + S(14)))) s_drag_id = r.id;
         if (s_drag_id == r.id && !d) {
             if (!ImGui::IsMouseDown(0)) s_drag_id.clear();
@@ -1366,6 +1651,17 @@ static void draw_row(ImDrawList* dl, const MRow& r, ImVec2 a, ImVec2 b, bool foc
         }
         break; }
     case RK_INFO:
+        if (r.grades_row) {   /* [trophies] each grade's badge, "got / of" */
+            static const char kG[4] = { 'P', 'G', 'S', 'B' };
+            float x = lx;
+            for (int k = 0; k < 4; k++) {
+                if (!r.grades[k * 2 + 1]) continue;
+                trophy_badge(dl, ImVec2(x + S(12), cy), S(12), kG[k], r.grades[k * 2] > 0, 1.0f);
+                const std::string c = sfmt("%d / %d", r.grades[k * 2], r.grades[k * 2 + 1]);
+                txt(dl, f_semi(), 14, ImVec2(x + S(30), cy - S(9)), focus ? C_TEXT : C_LABEL, c.c_str());
+                x += S(30) + tw(f_semi(), 14, c.c_str()) + S(26);
+            }
+        }
         if (!r.vtext.empty()) {
             const float vw = tw(f_semi(), 14, r.vtext.c_str());
             txt(dl, f_semi(), 14, ImVec2(right - S(54) - vw, cy - S(9)), focus ? acc() : C_MUTED2, r.vtext.c_str());
@@ -1387,7 +1683,7 @@ static void remap_page(ImDrawList* dl, ImVec2 a, float w, float h, double now, b
     if (nav) {
         const int dy = nav_dy(), dx = nav_dx();
         if (dy) { s_rm_row = ((s_rm_row + dy) % (N + 1) + N + 1) % (N + 1); s_scroll_focus = true; }
-        if (dx && s_rm_row < N) s_rm_col = ((s_rm_col + dx) % 4 + 4) % 4;
+        if (dx && s_rm_row < N) s_rm_col = ((s_rm_col + dx) % 5 + 5) % 5;   /* (#129) 5 cells */
         if (nav_ok() && s_rm.state == RM_IDLE) {
             if (s_rm_row < N) remap_begin(prm_rows[s_rm_row].ctl, s_rm_col, now);
             else { s_rm.state = RM_RESET; s_rm.modal_cancel = false; s_rm.open_reset = true; }
@@ -1395,11 +1691,11 @@ static void remap_page(ImDrawList* dl, ImVec2 a, float w, float h, double now, b
     }
     const bool clear_key = nav && (kp(ImGuiKey_GamepadFaceLeft, false) || kp(ImGuiKey_Delete, false) || kp(ImGuiKey_Backspace, false));
     const float rh = S(36), hh = S(26);
-    const float cellw = S(82), gap = S(6);
-    const float cells_x = a.x + w - S(6) - 4 * cellw - 3 * gap;
+    const float cellw = S(74), gap = S(5);
+    const float cells_x = a.x + w - S(6) - 5 * cellw - 4 * gap;
     /* column titles, outside the scrolling list */
-    static const char* const kCol[4] = { "Key", "Other key", "Mouse", "Controller" };
-    for (int c = 0; c < 4; c++)
+    static const char* const kCol[5] = { "Key", "Other key", "Mouse", "Controller", "Other pad" };   /* (#129) */
+    for (int c = 0; c < 5; c++)
         txt_fit(dl, f_semi(), 12, ImVec2(cells_x + c * (cellw + gap), a.y + S(4)), C_MUTED, kCol[c], cellw, 0.5f);
     ImGui::SetCursorScreenPos(ImVec2(a.x, a.y + hh));
     ImGui::BeginChild("##remap", ImVec2(w, h - hh), ImGuiChildFlags_None,
@@ -1437,18 +1733,27 @@ static void remap_page(ImDrawList* dl, ImVec2 a, float w, float h, double now, b
         int slots[2];
         const int extra = prm_key_slots(&m, r.ctl, s_rm.order[r.ctl], slots);
         s_rm.order[r.ctl][0] = slots[0]; s_rm.order[r.ctl][1] = slots[1];
-        if (s_rm.state != RM_IDLE && s_rm.ctl == r.ctl) { cap_slots[0] = slots[0]; cap_slots[1] = slots[1]; }
+        int pslots[2];   /* (#129) the two controller cells */
+        const int pextra = prm_pad_slots(&m, r.ctl, s_rm.pad_order[r.ctl], pslots);
+        s_rm.pad_order[r.ctl][0] = pslots[0]; s_rm.pad_order[r.ctl][1] = pslots[1];
+        if (s_rm.state != RM_IDLE && s_rm.ctl == r.ctl) { cap_slots[0] = slots[0]; cap_slots[1] = slots[1];
+                                                          s_rm.pad_cap[0] = pslots[0]; s_rm.pad_cap[1] = pslots[1]; }
         { const float nw = tw(f_semi(), 14, r.name);
           txt(cl, f_semi(), 14, ImVec2(ra.x + S(12), cy - S(9)), focus ? IM_COL32_WHITE : C_LABEL, r.name);
           txt_fit(cl, f_reg(), 12.5f, ImVec2(ra.x + S(12) + nw + S(6), cy - S(7)), C_MUTED2, r.does, cells_x - (ra.x + S(12) + nw + S(6)) - S(6)); }
-        for (int col = 0; col < 4; col++) {
+        for (int col = 0; col < 5; col++) {
             char name[48], tmp[24];
             if (col < 2) {
                 if (slots[col] < 0) snprintf(name, sizeof name, "-");
                 else if (col == 1 && extra) snprintf(name, sizeof name, "%s +%d", prm_key_name((uint32_t)slots[col], tmp, sizeof tmp), extra);
                 else snprintf(name, sizeof name, "%s", prm_key_name((uint32_t)slots[col], tmp, sizeof tmp));
             } else if (col == 2) remap_bits_label(m.mouse[r.ctl], PRM_MOUSE, name, sizeof name);
-            else remap_bits_label(m.pad[r.ctl], PRM_PAD, name, sizeof name);
+            else {   /* (#129) one controller input per cell, "+N" on the second for more */
+                const int pb = pslots[col - 3];
+                if (pb < 0) snprintf(name, sizeof name, "-");
+                else if (col == 4 && pextra) snprintf(name, sizeof name, "%s +%d", prm_pad_name((uint32_t)pb), pextra);
+                else snprintf(name, sizeof name, "%s", prm_pad_name((uint32_t)pb));
+            }
             const bool waiting = s_rm.state == RM_CAPTURE && s_rm.ctl == r.ctl && s_rm.slot == col;
             const float cx0 = cells_x + col * (cellw + gap);
             const ImVec2 ca(cx0, cy - S(13)), cb(cx0 + cellw, cy + S(13));
@@ -1476,9 +1781,10 @@ static void remap_page(ImDrawList* dl, ImVec2 a, float w, float h, double now, b
                     prm_clear(&m, r.ctl, PRM_MOUSE, -1);
                     snprintf(what, sizeof what, "%s: no mouse input", r.name);
                     remap_commit(m, what);
-                } else if (col == 3 && m.pad[r.ctl]) {
-                    prm_clear(&m, r.ctl, PRM_PAD, -1);
-                    snprintf(what, sizeof what, "%s: no controller input", r.name);
+                } else if (col >= 3 && pslots[col - 3] >= 0) {   /* (#129) that cell's input only */
+                    snprintf(what, sizeof what, "%s: %s cleared", r.name, prm_pad_name((uint32_t)pslots[col - 3]));
+                    prm_clear(&m, r.ctl, PRM_PAD, pslots[col - 3]);
+                    s_rm.pad_order[r.ctl][col - 3] = -1;
                     remap_commit(m, what);
                 }
             }
@@ -1528,9 +1834,10 @@ static void draw_menu(double now)
     if (s_tab >= s_ntabs) s_tab = 0;
     if (s_tab_want >= 0) { menu_set_tab(s_tab_want); s_tab_want = -1; }
     if (s_sub_want >= 0) { menu_sub(s_sub_want); s_sub_want = -1; }
-    if (s_sub == SUB_REMAP && s_tab != 3) s_sub = SUB_NONE;
-    if (s_sub == SUB_ZIP && s_tab != TAB_MODS) s_sub = SUB_NONE;
-    if (s_sub == SUB_NOTES && s_tab != TAB_UPDATE) s_sub = SUB_NONE;
+    if (s_sub == SUB_REMAP && tab_page(s_tab) != 3) s_sub = SUB_NONE;
+    if (s_sub == SUB_ZIP && tab_page(s_tab) != TAB_MODS) s_sub = SUB_NONE;
+    if (s_sub == SUB_NOTES && tab_page(s_tab) != TAB_UPDATE) s_sub = SUB_NONE;
+    if (s_sub) s_colfocus = false;
 
     const bool modal = menu_modal();
     const bool nav = !modal;
@@ -1541,9 +1848,9 @@ static void draw_menu(double now)
     R.clear();
     const bool list_page = s_sub == SUB_NONE || s_sub == SUB_ZIP;
     if (s_sub == SUB_ZIP) page_zip(R);
-    else if (s_sub == SUB_NONE) kPageFn[tab_page(s_tab)](R);
+    else if (s_sub == SUB_NONE) group_rows(s_tab, R);
     const int n = (int)R.size();
-    const bool pills = s_sub == SUB_NONE && s_tab == 1;      /* Graphics: the presets */
+    const bool pills = s_sub == SUB_NONE && !strcmp(grp(s_tab).key, "resolution");   /* the presets */
     const bool back_pill = s_sub != SUB_NONE;
     const int fmin = (pills || back_pill) ? -1 : 0;
     /* the focus: kept on the same row by its id while the list changes */
@@ -1572,7 +1879,12 @@ static void draw_menu(double now)
         if (ImGui::IsKeyDown(ImGuiKey_GamepadL2) || ImGui::IsKeyDown(ImGuiKey_LeftBracket)) s_split = std::max(0.0f, s_split - dt * 0.6f);
         if (ImGui::IsKeyDown(ImGuiKey_GamepadR2) || ImGui::IsKeyDown(ImGuiKey_RightBracket)) s_split = std::min(1.0f, s_split + dt * 0.6f);
     }
-    if (nav && list_page) {
+    if (nav && list_page && s_colfocus) {
+        /* [menu-g] the group column: up / down pick a group, right or Cross go into its rows */
+        const int gdy = nav_dy();
+        if (gdy) s_tab_want = (s_tab + gdy + s_ntabs) % s_ntabs;
+        if (nav_dx() > 0 || nav_ok()) { s_colfocus = false; s_scroll_focus = true; fprintf(stderr, "[overlay] menu: into %s\n", grp(s_tab).name); }
+    } else if (nav && list_page) {
         const int dy = nav_dy();
         if (dy) {
             int i = s_fi;
@@ -1614,7 +1926,19 @@ static void draw_menu(double now)
 
     /* the card's content: the focused row, the pills or the footer */
     Card cd;
-    if (list_page && s_fi >= 0 && s_fi < n) {
+    if (s_colfocus && list_page) {   /* [menu-g] a group: what is in it */
+        cd.title = grp(s_tab).name;
+        std::string names;
+        int k = 0;
+        for (const MRow& r : R) {
+            if (r.kind == RK_HEAD || r.label.empty() || r.compact) continue;
+            if (k == 8) { names += ", ..."; break; }
+            names += (k ? ", " : "") + r.label;
+            k++;
+        }
+        cd.desc = names;
+        cd.status = "Right or Cross: its settings. Circle: back to the game.";
+    } else if (list_page && s_fi >= 0 && s_fi < n) {
         const MRow& r = R[(size_t)s_fi];
         cd.title = r.label; cd.desc = r.desc; cd.status = r.status; cd.warn = r.status_warn; cd.note = r.note;
         cd.when = r.kind == RK_ACTION && r.when == WH_INSTANT && !r.vars && !r.extra ? WH_NONE : r.when;
@@ -1631,7 +1955,7 @@ static void draw_menu(double now)
         cd.cost = s_pill == 0 ? 1 : 3;
         cd.when = WH_INSTANT;
     } else if (s_fi == -1 && back_pill) {
-        cd.title = "Back"; cd.desc = sfmt("Back to %s (Circle or Esc).", kTabName[tab_page(s_tab)]);
+        cd.title = "Back"; cd.desc = sfmt("Back to %s (Circle or Esc).", grp(s_tab).name);
     } else if (s_fi == n) {
         cd.title = s_foot ? "Resume" : "Quit game";
         cd.desc = s_foot ? "Back to the game (Circle or Esc). Changes are saved." : "Ends the game. Progress since your last save is lost.";
@@ -1649,20 +1973,24 @@ static void draw_menu(double now)
       dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(mid, H), c0, c1, c1, c0);
       dl->AddRectFilledMultiColor(ImVec2(mid, 0), ImVec2(pw, H), c1, c2, c2, c1); }
 
-    /* the rail */
+    /* [menu-g] the groups, by name */
     for (int t = 0; t < s_ntabs; t++) {
-        const ImVec2 a(S(L_RAILX), S(L_RAILY) + t * S(L_RAILB + L_RAILGAP)), b(a.x + S(L_RAILB), a.y + S(L_RAILB));
+        const ImVec2 a(S(L_GRPX), S(L_GRPY) + t * S(L_GRPH)), b(a.x + S(L_GRPW), a.y + S(L_GRPH - 4));
         const bool on = t == s_tab, h = mouse && hov(a, b);
-        rect(dl, a, b, on ? acc_soft() : h ? rgba(255, 255, 255, 0.06f) : 0, 10);
-        icon(dl, tab_page(t), ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f), S(20), on ? acc() : h ? C_LABEL : C_MUTED);
-        if (h) { ImGui::SetTooltip("%s", kTabName[tab_page(t)]); if (ImGui::IsMouseClicked(0)) s_tab_want = t; }
+        if (on) {
+            rect(dl, a, b, acc_soft(), 8);
+            rect(dl, ImVec2(a.x, a.y + S(6)), ImVec2(a.x + S(3), b.y - S(6)), acc(), 2);
+            if (s_colfocus) dl->AddRect(ImVec2(a.x - S(2), a.y - S(2)), ImVec2(b.x + S(2), b.y + S(2)), vk_ov_u32(vk_ov_theme().accent_hi, 0.9f), S(10), 0, S(2));
+        } else if (h) rect(dl, a, b, rgba(255, 255, 255, 0.06f), 8);
+        txt_fit(dl, on ? f_semi() : f_reg(), 17, ImVec2(a.x + S(14), a.y + S(7)), on ? C_TEXT : h ? C_TEXT : C_LABEL, grp(t).name, S(L_GRPW - 22));
+        if (h && ImGui::IsMouseClicked(0)) { s_tab_want = t; s_colfocus = false; }
     }
 
     /* the header */
     const float cx = S(L_COLX), cw = S(L_COLW);
     float y = S(L_TOP);
-    { std::string small = "SETTINGS", big = kTabName[tab_page(s_tab)];
-      if (s_sub) { small = kTabName[tab_page(s_tab)]; big = s_sub == SUB_REMAP ? "Buttons and keys" : s_sub == SUB_ZIP ? "Install from a zip" : "What's new"; }
+    { std::string small = "SETTINGS", big = grp(s_tab).name;
+      if (s_sub) { small = grp(s_tab).name; big = s_sub == SUB_REMAP ? "Buttons and keys" : s_sub == SUB_ZIP ? "Install from a zip" : "What's new"; }
       for (char& ch : small) ch = (char)toupper((unsigned char)ch);
       for (char& ch : big) ch = (char)toupper((unsigned char)ch);
       txt_spaced(dl, f_semi(), 12, ImVec2(cx, y), C_MUTED, small.c_str(), 3);
@@ -1726,8 +2054,8 @@ static void draw_menu(double now)
             }
             if (b.y >= rows_y - S(60) && a.y <= rows_y + rows_h + S(60)) {
                 const bool h = rmouse && hov(a, b);
-                if (h && mouse_moved && focusable(r)) { s_fi = i; s_fkey = r.id; }
-                draw_row(rl, r, a, b, i == s_fi, h);
+                if (h && mouse_moved && focusable(r)) { s_fi = i; s_fkey = r.id; s_colfocus = false; }
+                draw_row(rl, r, a, b, !s_colfocus && i == s_fi, h);
             }
             off += rh + S(L_ROWGAP);
         }
@@ -1753,7 +2081,8 @@ static void draw_menu(double now)
           x += w + S(5);
       };
       auto label = [&](const char* t) { txt(dl, f_reg(), 13, ImVec2(x, cyf - S(9)), C_MUTED2, t); x += tw(f_reg(), 13, t) + S(14); };
-      keycap("L1"); keycap("R1"); label("Tabs");
+      keycap("L1"); keycap("R1"); label("Groups");
+      keycap("Circle"); label(s_colfocus ? "Close" : "Back");
       keycap("F3"); label("PS3 look");
       if (s_sub) { keycap("Esc"); label("Back"); }
       /* Resume, Quit game */

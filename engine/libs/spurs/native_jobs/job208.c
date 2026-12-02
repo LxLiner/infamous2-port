@@ -20,7 +20,7 @@
 #include <stdio.h>
 
 #if defined(__clang__)
-#pragma clang attribute push(__attribute__((target("avx2,fma,sse4.1,bmi,bmi2,popcnt"))), apply_to = function)
+NJ_TARGET_PUSH
 #endif
 
 extern int g_spu_edge_vp_on;

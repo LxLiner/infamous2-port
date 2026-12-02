@@ -18,3 +18,4 @@
 002EDC78 40 38A00005 38A00006,38A00007,38A00008   # li r5,5: func_002EDB68's manager (second)
 00350EBC 40 38A00005 38A00006,38A00007,38A00008   # li r5,5: func_00350DF4's manager
 0035210C 40 38A00005 38A00006,38A00007,38A00008   # li r5,5: func_00351EF4's manager
+002E7D34 41 900B8974 60000000                               # [rthread] the walk's last loop: stw r0,-0x768C(r11) (view+0x8974 = 0 per view) -> nop while pc-rthread still draws (M7 overlap; inf2_rthread.c does the zeroing on the render queue)

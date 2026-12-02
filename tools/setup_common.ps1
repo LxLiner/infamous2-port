@@ -449,8 +449,11 @@ function Get-SetupChecks([string]$Disc, [string]$Rpcs3, [string]$DiscKey = "", [
 
     # --- this PC
     Add ([Environment]::Is64BitOperatingSystem) "64-bit Windows" ([Environment]::OSVersion.VersionString)
+    # (cpu-compat) AVX2 = the default game module; SSE4.2 without AVX2 = Setup builds Infamous2Game_v2.dll (tools\build_module.py
+    # --isa auto), slower but it plays: a note, not a stop. Below SSE4.2 (x86-64-v2) nothing runs. 40 = PF_AVX2, 38 = PF_SSE4_2.
     $avx2 = [PortSetup.Cpu]::IsProcessorFeaturePresent(40)
-    Add $avx2 "CPU with AVX2" $(if ($avx2) { "yes" } else { "the port is built for AVX2 CPUs (Intel 4th gen / AMD Ryzen or newer)" })
+    $sse42 = [PortSetup.Cpu]::IsProcessorFeaturePresent(38)
+    Add $(if ($avx2) { $true } else { $null }) "Processor" $(if ($avx2) { "AVX2: yes" } elseif ($sse42) { "no AVX2: Setup builds the version for older processors (slower, but it plays)" } else { "Windows does not report SSE4.2 or AVX2 here: the game checks the processor itself when it starts (it needs SSE4.2: Intel Core from 2009 / AMD from 2011 or newer)" })
     $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
     Add $(if ($ram -ge 16) { $true } else { $null }) "Memory" "$ram GB$(if ($ram -lt 16) { ' (16 GB or more recommended: the build is large)' })"
     $drive = (Get-Item -LiteralPath $root).PSDrive

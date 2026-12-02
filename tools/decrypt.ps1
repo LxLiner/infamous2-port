@@ -128,7 +128,8 @@ function Invoke-DecryptorWith {
         $argLine = "-I `"$tool`" decrypt$extra `"$InPath`" `"$OutPath`""
     } elseif (-not $Template) {
         # The default: the RPCS3 adapter, each path quoted as one argument (folder names with spaces or [ ] work)
-        $exe = "powershell"
+        $exe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"   # by full path (GitHub #144: PATH without it)
+        if (-not (Test-Path -LiteralPath $exe)) { $exe = "powershell" }
         $argLine = "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'rpcs3-adapter.ps1')`" `"$InPath`" `"$OutPath`""
     } else {
         # A configured tool: <program> ... "{in}" ... "{out}" (quote a fixed argument that holds spaces as its own part)

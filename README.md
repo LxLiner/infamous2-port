@@ -1,35 +1,96 @@
 <div align="center">
 
-![inFAMOUS 2 native PC port for Windows and Linux: 3.4x RPCS3 at the same spot, no RPCS3 needed](docs/social-preview.png)
+![inFAMOUS 2 native PC port for Windows and Linux](docs/social-preview.png)
 
 # inFAMOUS 2: native PC port
 
-**Your own PS3 copy of inFAMOUS 2, recompiled into a real PC program for Windows and Linux.**<br>
-No emulator while you play, and no emulator to install it.
+**Your own PS3 copy of inFAMOUS 2, rebuilt as a real PC game for Windows and Linux.**<br>
+No emulator. Native resolution up to 4K, DLSS, FSR, mods, cheats and any controller.
 
 [![Latest release](https://img.shields.io/github/v/release/SamiEnazi/infamous2-port?label=latest&color=f2b200)](../../releases/latest)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)](#what-you-need)
-[![Linux and Steam Deck](https://img.shields.io/badge/Linux-Steam%20Deck-FCC624?logo=linux&logoColor=black)](#linux-and-steam-deck)
-[![Renderer: Vulkan](https://img.shields.io/badge/renderer-Vulkan-AC162C?logo=vulkan&logoColor=white)](#how-it-works)
-[![Native 1080p, up to 4K](https://img.shields.io/badge/native-1080p%20%E2%80%A2%20up%20to%204K-6250d6)](#what-you-get)
-[![3.4x the frame rate of RPCS3](https://img.shields.io/badge/vs%20RPCS3-3.4%C3%97%20the%20fps-2a78d6)](#performance)
+[![Linux and Steam Deck](https://img.shields.io/badge/Linux-Steam%20Deck-FCC624?logo=linux&logoColor=black)](#install-on-linux-and-steam-deck)
+[![DLSS + DLAA](https://img.shields.io/badge/NVIDIA-DLSS%20%2B%20DLAA-76B900?logo=nvidia&logoColor=white)](#new-in-v064)
+[![AMD FSR](https://img.shields.io/badge/AMD-FSR-ED1C24?logo=amd&logoColor=white)](#new-in-v064)
+[![Older CPUs welcome](https://img.shields.io/badge/CPU-no%20AVX2%20needed-6250d6)](#new-in-v064)
 [![Any controller](https://img.shields.io/badge/controllers-plug%20%26%20play-1baf7a?logo=steamdeck&logoColor=white)](#what-you-get)
 [![License: MIT](https://img.shields.io/badge/license-MIT-1baf7a)](LICENSE)
 [![Visitors](https://komarev.com/ghpvc/?username=SamiEnazi-infamous2-port&label=visitors&color=3fa9ff&style=flat)](https://github.com/SamiEnazi/infamous2-port)
 
+<a href="../../releases/latest"><img alt="Download Setup.exe" src="https://img.shields.io/badge/Download-Setup.exe-f2b200?style=for-the-badge&logo=windows&logoColor=black" height="48"></a>
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 <a href="https://paypal.me/samiEnazi"><img alt="Support the port on PayPal" src="https://img.shields.io/badge/Support%20the%20port-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white" height="48"></a>
 
 </div>
 
-## What this is
+## New in v0.6.4
 
-Setup translates the game's PS3 code into PC code **on your machine**, from your own copy, and compiles it. The
-game then runs directly on your CPU, with its graphics drawn through Vulkan: native 1080p up to 4K, any
-controller or keyboard and mouse, an in-game settings menu, mods, cheats, a save manager and trophies.
+### NVIDIA DLSS and DLAA
+NVIDIA's AI upscaling for a sharp, clean picture, or **DLAA** for the smoothest edges at full resolution. On every
+NVIDIA RTX card.
 
-> **No game content is included, and none is downloaded.** You need your own copy of the game. Builds of the
-> game (the `.exe`) are never shared, because they contain the game's code. Each player builds their own.
+### AMD FSR
+Sharp upscaling and anti-aliasing on **any** graphics card: FSR 3.1, and FSR 4 on AMD cards that support it.
+Pick **Auto** and the game chooses the best one for your card.
+
+### HD Texture Pack support
+Turn on the HD texture pack for sharper, more detailed surfaces everywhere. The pack is a separate download.
+
+### Older CPUs are welcome
+**No AVX2 needed any more.** Sandy Bridge, Ivy Bridge, AMD FX and other older processors now run the game: Setup
+sees your CPU and builds the right version for it.
+
+### Up to 14% faster
+**Up to 14% more frames per second and up to 16% smoother** than v0.6.3 on the same PC, plus less input lag and steadier frame pacing.
+
+### And much more
+- **Detail distance:** buildings and streets stay detailed much farther away.
+- **Change resolution and upscaler while you play,** no restart.
+- **Trophy popups** in the game, and a trophy page in the menu.
+- **Lightning colours:** paint Cole's lightning in any colour, even black.
+- **New cheats:** all karmic boosts at once, and unlocked powers that stay unlocked.
+- **Skip cutscene movies:** hold START or ✕.
+- **Less input lag,** smoother frame pacing and no more shader stutter when the cache saves.
+- **Discord status:** your friends see your karma rank and time played.
+- **Big fixes:** the freeze after the karma movies, wrong colours in Japanese, Korean and Chinese, "Save failed"
+  on autosaves, the ultrawide HUD blink, black floors after long sessions, and more.
+
+[Every change in v0.6.4](#every-change-in-v064)
+
+## See the difference
+
+**Upscalers:** native 1080p, FSR, DLSS and DLAA, close up on the same frame.
+
+![Native 1080p, FSR, DLSS and DLAA on the same frame](docs/v064-upscalers.jpg)
+
+**HD textures:** the original textures (left) and the HD pack (right).
+
+![Original textures (left) and the HD texture pack (right)](docs/v064-hd.jpg)
+
+**Detail distance:** Low (left) and Ultra (right): the far buildings keep their full detail.
+
+![Detail distance Low (left) and Ultra (right)](docs/v064-detail.jpg)
+
+**Resolution:** the PS3's 720p (left) and native 4K (right).
+
+![720p (left) and native 4K (right)](docs/v064-resolution.jpg)
+
+## Faster than ever
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/perf064-dark.svg">
+  <img alt="Frames per second: v0.6.3 against v0.6.4" src="docs/perf064-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/perf064-lows-dark.svg">
+  <img alt="The slowest 1% of frames: v0.6.3 against v0.6.4" src="docs/perf064-lows-light.svg" width="760">
+</picture>
+
+Measured on the test PC (i5-13600K, RTX 2070 Super) with the same save and the same route through the opening, the build Setup makes for you, alternating runs. At 1080p this PC's graphics card sets the pace, so the gain there is smaller.
+
+> **No game content is included, and none is downloaded.** You need your own copy of the game: Setup builds the PC
+> version from it, on your PC. Builds of the game are never shared.
 
 ## Install in 3 steps
 
@@ -40,15 +101,159 @@ controller or keyboard and mouse, an in-game settings menu, mods, cheats, a save
 3. Press **Install**, wait, press **Play**.
 
 That's all. No RPCS3, no Git, no Python, no Visual Studio, no admin rights, and nothing is installed into Windows.
-Setup downloads about 85 MB from GitHub (the port and its own tools) and 433 MB from Sony's servers (the game's
+Setup downloads about 150 MB from GitHub (the port and its own tools) and 433 MB from Sony's servers (the game's
 1.04 update and the PS3 system software, the same files a PS3 downloads), copies your game into the port's folder
 and builds it once. On the test PC the whole install took 12 to 15 minutes.
 
 ![Setup: pick your game, one progress bar, then Play](docs/setup.png)
 
-Linux and the Steam Deck: [see below](#linux-and-steam-deck). More detail on copies and keys: [FAQ](#faq).
+Linux and the Steam Deck: [the next section](#install-on-linux-and-steam-deck). More detail on copies and keys:
+[FAQ](#faq).
 
-## What's new in v0.6.3
+## Install on Linux and Steam Deck
+
+It is meant to work the same on any 64-bit Linux (SteamOS, Bazzite, Ubuntu, Fedora, Arch, ...; tested on a Steam Deck
+and Ubuntu 22.04), with nothing to install first and no password: everything the build needs is downloaded into the port's own folder. Your PC needs a 64-bit CPU
+(with AVX2 for the faster build; without it the version for older processors is built, new and not yet tried on
+Linux), a graphics driver with Vulkan (Mesa or NVIDIA's; desktops have it already) and a Linux from 2022 or later
+(glibc 2.35: Ubuntu 22.04, Debian 12, Fedora 36, SteamOS 3.5 and newer). On a Steam Deck, switch to Desktop Mode first.
+
+1. Download **`inFAMOUS2-port-v…-Linux-x64.zip`** from the [latest release](../../releases/latest) and unpack it
+   where the game should live, for example `~/Games/inFAMOUS2` (on a Deck: the internal storage, with about 10 GB
+   free).
+2. Double-click the program **Install inFAMOUS 2** in that folder. If the desktop asks whether to run it, choose
+   Execute / Run.
+   **GNOME** (Ubuntu, Fedora Workstation): if the file manager does not start it, right-click it and choose
+   **Run as a Program**, or open a terminal in the folder and type `bash tools/install_gui.sh`. Without zenity or
+   kdialog the installer asks its questions in a terminal window.
+3. The first window says what the install does, with two boxes, both ticked: **Optimise for this PC** (see below)
+   and **Add to Steam** (shown when Steam is installed). With Add to Steam you can change the name the game gets in
+   your Steam library. Press **Install**.
+4. **Your game folder.** The one in RPCS3's game list is offered (EmuDeck: `Emulation/roms/ps3/…`, also on the SD
+   card); press **Use it**, or **Choose another** and pick the folder that holds `PS3_GAME`.
+5. **How to use it:**
+   - **Use the game from its folder** (the default): nothing is copied, which saves about 14 GB. The game only reads
+     that folder and never changes it, so it has to be there whenever you play: keep the SD card in. If it is
+     missing, Play says so; put the card back in and start again.
+   - **Copy the game into this folder**: about 14 GB more and a few minutes longer. Afterwards the port needs nothing
+     outside its folder, the SD card can go, and the folder can be moved anywhere.
+6. Wait while it builds. A window shows each step and the minutes so far. On a Steam Deck the whole install takes
+   about 25 minutes, or about 40 with Optimise (copying the game adds about 4). With Optimise, a game window opens
+   in the middle and plays by itself for about 7 minutes, with the sound off: don't touch it or close it.
+7. With Add to Steam: Steam has to be closed for a moment, because it rewrites its list of games when it exits.
+   The installer asks to close it (or waits until you have), adds the shortcut, and tells you to start Steam again.
+8. Press **Play now**. Later, double-click the program **Play inFAMOUS 2** in the same folder (no Steam needed),
+   start **inFAMOUS 2 (PC port)** from the application menu, or, with Add to Steam, start it from your Steam library,
+   also in Game Mode. Before the game is built, Play inFAMOUS 2 starts the installer.
+
+**Add to Steam** adds one non-Steam game that starts this folder's `tools/play.sh`, with artwork made from your
+game's own icon and background (`PS3_GAME/ICON0.PNG`, `PIC1.PNG`). It only ever adds an entry: your other shortcuts
+are not changed, a name that is already taken gets another one (you are asked), and Steam's list is copied to
+`shortcuts.vdf.bak-<time>` first. If you move the port's folder, add it again (installer menu: Add to Steam).
+
+**Optimise for this PC** (PGO): the game is compiled once with counters, plays a new game by itself, and is compiled
+again with what it learned on your PC. The new game is the same for every copy and every region: the title, the
+opening, and the tutorial on the pier played the way it asks (look around, run to the gate, blast it open, on toward
+the disturbance). On Linux both the game code and the engine are optimised (on Windows only the game code: the engine
+comes prebuilt). On a Steam Deck that made a busy street about 9 % and a plaza about 7 % faster. If any part of
+it fails, you get the normal build. The profile stays on your PC.
+
+**DLC** is found by itself when it is installed in RPCS3. Without RPCS3, put the DLC's unlock files (`*.edat`)
+into the `dlc` folder in the port's folder: they are picked up at the next start.
+
+Double-click **Install inFAMOUS 2** again at any time to play, rebuild (after an update, or to repair it), optimise,
+or add it to Steam. Your saves and settings stay.
+
+**For the best performance on a Steam Deck, set the GPU clock to 1100 MHz:** in Game Mode, open Quick Access (…)
+→ Performance → Advanced view → Manual GPU clock control → 1100 MHz, ideally with "Use per-game profile" on for this
+game. The Deck's CPU and GPU share one 15 W budget. Above about 1100 MHz the GPU takes power the CPU needs, and the
+game gets slower and less steady: on a busy street, 1400 MHz was 5-7 % slower than 1100 and 1600 MHz about 10 %
+slower. 1000-1200 MHz were about the same.
+
+## Every change in v0.6.4
+
+<details>
+<summary>The full list (new, faster, fixed)</summary>
+
+**New**
+- **Upscalers** (F2 → Graphics): *Upscaler* **Auto** (the default: DLSS on NVIDIA RTX cards, else FSR), **FSR 1**,
+  **FSR** (AMD FSR 3.1, or FSR 4 on AMD cards that have it) and **DLSS**; *Upscaler quality*: Off, **DLAA / native
+  (100%)**, Ultra Quality, Quality, Balanced, Performance. DLAA draws the game at your window's size and uses DLSS or
+  FSR only to smooth the edges ([#147](../../issues/147), [#26](../../issues/26)). The game has no motion data for
+  people and effects, so those can look a little rougher while they move.
+- **Resolution and upscaler change in the running game,** no restart.
+- **HD texture pack support** (F2 → Graphics → *HD texture pack*, or Setup's checkbox): sharper textures from the HD
+  pack, a separate download into the port's `hdtex` folder. Smaller graphics cards load each texture at a lower size.
+- **Trophies:** a popup with the trophy's icon, grade, name and description when one unlocks, and an F2 → Trophies
+  page.
+- **Detail distance** (F2 → Graphics): Low / Normal / High / Ultra moves the game's level-of-detail distances out, so
+  buildings keep their detailed models farther away ([#42](../../issues/42), [#149](../../issues/149)).
+- **Skip cutscene movies:** hold START or ✕ (or Enter, Esc, Space) for half a second; a ring fills while you hold.
+- **Depth of field at the render resolution** (F2 → Effects, off by default): the background blur in cutscenes is
+  smooth instead of blocky ([#136](../../issues/136), by legentus, [#138](../../pull/138)).
+- **Lightning colours** (F2 → Cheats): the inside and the outline of Cole's arcs, for good and evil karma, plus his
+  power particles, fingertip and hand glows, the HUD meter and the karma ring. Black and your own hues too.
+- **New cheats:** *All karmic boosts* (all six at once, whatever your karma; [#85](../../issues/85), from bungholio's
+  patch), and *Unlock all powers* now survives saves and reloads ([#102](../../issues/102)).
+- **inFAMOUS 1's trophies count for "Continue your story"** when its unlocks are on your PC: a
+  `trophies/NPWR00660.json`, or an RPCS3 trophy folder ([#49](../../issues/49), from 3941701's patch).
+- **Older processors:** the port now runs on CPUs without AVX2 (Sandy Bridge, Ivy Bridge, AMD FX and similar). Setup
+  sees it and builds a version for them: slower than on an AVX2 CPU, but it plays ([#15](../../issues/15)). Tested
+  by making the test PC act as such a CPU; no real one yet, so reports are welcome.
+- **The F2 menu:** named groups, fully usable with a controller, bigger text.
+- **Discord:** F2 → About → *Show on Discord* shows "Playing inFAMOUS 2" with the box art, your karma rank and the
+  time played.
+- **World map panning** with a controller, WASD or the mouse ([#112](../../pull/112), by legentus); a **second
+  controller button** for each control ([#129](../../issues/129)); **live mods** switch on and off without a
+  restart ([#109](../../pull/109), by legentus); the sound **follows Windows' default output** device
+  ([#113](../../pull/113), by legentus).
+
+**Faster and smoother**
+- **Up to 14 % faster than v0.6.3,** and the slowest 1 % of frames up to 16 % faster: 241 fps against 211 at 720p
+  (slowest 1 %: 225 against 194), 194 against 183 at 1080p, on the test PC (i5-13600K, RTX 2070 Super), same save,
+  same route through the opening, the build Setup makes, alternating runs. Less work per frame for the main thread,
+  the PS3 job system and the drawing, a native draw path for most of the game's scenery, and a better-trained
+  optimised engine.
+- **Less input lag:** about 2.5 ms less from button to screen uncapped, about 4 ms less at a 60 fps cap.
+- **Shaders:** "Preparing shaders: N of M" while they build, the important ones first, and a freeze of about a
+  second when the shader cache was saved is gone.
+- One game frame in about 700 was never shown (a micro-stutter), and single white, brown or black frames flashed:
+  both fixed.
+
+**Fixed**
+- **Freeze after the karma rank-up movies** ([#94](../../issues/94)): the port sometimes ran the wrong piece of the
+  game's audio code on the sound processor, which stopped the game. Audio jobs now always get the code they ask for.
+- **Rainbow colours and about 30 fps with Japanese, Korean or Chinese text** ([#117](../../issues/117)).
+- **"Save failed" on autosaves,** which came and went between starts ([#99](../../issues/99)).
+- **Floors going black after a long session,** and the black fog ([#115](../../issues/115),
+  [#38](../../issues/38); [#111](../../pull/111) by legentus).
+- **Ultrawide (21:9, 32:9): the blinking HUD** ([#105](../../issues/105), [#47](../../issues/47)).
+- **A green line around movies** ([#134](../../issues/134), by legentus, [#137](../../pull/137)).
+- **Setup:**
+  - It no longer stops at the firmware step on PCs where PowerShell isn't in the PATH
+    ([#144](../../issues/144)).
+  - An encrypted disc image with its key no longer gives scrambled files ([#86](../../issues/86)).
+  - A PSN copy in a hand-made `PS3_GAME` folder installs ([#77](../../issues/77)).
+- **Settings load and save** when the game is started through its .exe ([#121](../../issues/121)); a desktop
+  shortcut you deleted is not made again ([#75](../../issues/75), [#110](../../issues/110)).
+- **HUD:** the minimap and meters no longer wash out to white, and the pause menu's Powers list is no longer black.
+- **Striped ice** (our lightning-colour cheat recoloured textures the ice shares).
+- **Linux and Steam Deck:**
+  - Deck performance work, the wide-picture flicker fix, the optimising installer and Steam shortcut
+    ([#119](../../pull/119), by karellopez).
+  - No more crash at start with a controller on Bazzite / SteamOS ([#120](../../issues/120),
+    [#122](../../issues/122), [#132](../../issues/132); [#130](../../pull/130) by gwennocas).
+  - An update now really rebuilds the engine ([#95](../../issues/95)).
+  - RecompLauncher runs `setup.sh` ([#148](../../pull/148), by Xarishark).
+
+</details>
+
+## Earlier versions
+
+<details>
+<summary>v0.6.3, v0.6.2, v0.6.1, v0.6.0</summary>
+
+### v0.6.3
 
 A hotfix.
 
@@ -65,7 +270,7 @@ A hotfix.
   pauses and is free to bind in F2 → Controls. Your `input.toml` follows by itself, unless you had changed the
   pause key. F2 or Alt+Tab frees the mouse.
 
-## What's new in v0.6.2
+### v0.6.2
 
 A stability update.
 
@@ -78,7 +283,7 @@ A stability update.
   after the mouse stops. And the **Alt keys can be bound** ([#68](../../issues/68)).
 - **Low-end PCs:** the start notice names the 720p picture it chose ([#73](../../issues/73)).
 
-## What's new in v0.6.1
+### v0.6.1
 
 - **Windows 10: Setup installs again.** v0.6.0 stopped on Windows 10 with *"unpacking llvm-22.1.8-slim-win-x64.7z
   failed: tar.exe: LZMA codec is unsupported"* ([#62](../../issues/62), [#70](../../issues/70)): it used Windows'
@@ -89,7 +294,7 @@ A stability update.
   from RPCS3 when it has them, and files you put in the port's `dlc` folder are used at the next start
   ([FAQ](#faq)).
 
-## What's new in v0.6.0
+### v0.6.0
 
 **Install**
 - **One small Setup, one pick.** About 85 MB from GitHub instead of 1.3 GB of build tools, and no Microsoft
@@ -135,6 +340,8 @@ A stability update.
 
 Every version and its changes: [Releases](../../releases).
 
+</details>
+
 ## The F2 menu
 
 ![The new F2 menu over the live game, with the PS3 | YOURS compare line](docs/menu.jpg)
@@ -142,7 +349,8 @@ Every version and its changes: [Releases](../../releases).
 Press **F2** (or hold L3+R3) while you play:
 
 - The game stays visible behind a panel on the left.
-- One icon per page: Display, Graphics, Audio, Controls, HUD, Lighting, Effects, Mods, Update, Cheats, About.
+- One icon per page: Display, Graphics, Audio, Controls, HUD, Lighting, Effects, Mods, Update, Trophies, Cheats,
+  About.
   Change page with L1 / R1, Q / E, or a click.
 - **Presets** on the Graphics page: *Standard* and *Low-end PC*. Change anything and it becomes *Your mix*.
 - **One line of help per setting:** what it does, what it costs, and whether it applies at once or after a restart.
@@ -151,7 +359,7 @@ Press **F2** (or hold L3+R3) while you play:
 - **About:** the version, the project page, and the people who support the port.
 - Two themes: Hero (blue) and Infamous (red).
 
-## Performance
+## Performance against RPCS3
 
 Everything here was measured on one test PC on 17 Nov 2026: i5-13600K, RTX 2070 Super, 32 GB, Windows 11. The game
 drew at 720p internal (the PS3's own resolution) on both sides, uncapped, with the build Setup makes.
@@ -203,7 +411,8 @@ Story videos and cutscenes run at 30 fps in both, as on the PS3.
 ## What you get
 
 - **Native 1080p and up:** F2 → Graphics → *Internal resolution*: 720p / 1080p / 1440p / 4K, with SMAA, FXAA or
-  MSAA, FSR 1 upscaling and sharpening.
+  MSAA, NVIDIA DLSS and DLAA, AMD FSR, and sharpening; resolution and upscaler change in the running game.
+- **HD texture pack support:** sharper textures with the HD pack (a separate download).
 - **Any controller, plug and play:** Xbox, DualShock 4, DualSense, Switch Pro, 8BitDo and every pad in the
   community [SDL_GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB). The button pictures follow what
   you play with. Every button and key can be remapped in F2 → Controls.
@@ -213,13 +422,15 @@ Story videos and cutscenes run at 30 fps in both, as on the PS3.
   F3 flips to the original PS3 look.
 - **HD fire, smoke and effects:** drawn at full resolution instead of the PS3's 512×288, plus texture packs.
 - **Widescreen:** 21:9, 32:9 and 16:10. You see more at the sides, nothing is stretched.
-- **Cheats (F2 → Cheats):** invincibility, infinite energy, super jump, karma rank, unlock all powers, one-hit
-  kills, longer glide, black lightning, saved spots (F7) and more.
+- **Cheats (F2 → Cheats):** invincibility, infinite energy, super jump, karma rank, all karmic boosts, unlock all
+  powers, one-hit kills, longer glide, black lightning, saved spots (F7) and more.
 - **Mods:** [see below](#mods).
 - **Save manager:** every save with its picture, mission, completion and date; New Save Data, overwrite, delete.
-- **Trophies:** the game's 52 trophies unlock as on a PS3, and Playnite and RecompLauncher can read them.
+- **Trophies:** the game's 52 trophies unlock as on a PS3, with a popup and an F2 → Trophies page, and Playnite and
+  RecompLauncher can read them.
 - **Languages:** F2 → Audio → Language picks voice and text separately, from what your disc has.
-- **Field of view slider, depth of field switch, a frame rate cap, an fps counter (F1).**
+- **Field of view slider, detail distance, depth of field switch, a frame rate cap, an fps counter (F1).**
+- **Discord:** shows the game, your karma rank and the time played (F2 → About).
 
 ![720p upscaled (left) vs native 1080p (right)](docs/feat-1080p.jpg)
 
@@ -254,7 +465,7 @@ there, and it keeps a copy of RPCS3's file once (`TROPUSR.DAT.port-backup`).
 
 **RecompLauncher:** started from RecompLauncher, the port reports each trophy to
 [Recomp Achievements](https://github.com/elripalda/RecompAchievements). A cheat that changes play makes the
-session's later unlocks Casual. Picking or saving a spot and Black lightning don't.
+session's later unlocks Casual. Picking or saving a spot and the Lightning colours don't.
 </details>
 
 ## What you need
@@ -264,10 +475,10 @@ session's later unlocks Casual. Picking or saving a spot and Black lightning don
   - the game's **folder** (the one that holds `PS3_GAME`, or the PSN version's own folder)
   - a **disc image** (`.iso`)
   - a **PSN package** (`.pkg`)
-- **A PC with:** Windows 10/11 64-bit (or [Linux](#linux-and-steam-deck)), a CPU with AVX2 (Intel 4th gen / AMD
-  Ryzen or newer), a Vulkan graphics card, 16 GB RAM, about 16 GB free disk space on a local drive (not a network
+- **A PC with:** Windows 10/11 64-bit (or [Linux](#linux-and-steam-deck)), a 64-bit CPU with SSE4.2 (AVX2, Intel 4th gen / AMD
+  Ryzen or newer, is faster; older ones get a slower build), a Vulkan graphics card, 16 GB RAM, about 16 GB free disk space on a local drive (not a network
   drive).
-- **Internet for the install:** about 85 MB from GitHub and 433 MB from Sony.
+- **Internet for the install:** about 150 MB from GitHub and 433 MB from Sony.
 
 Tested PCs: the test PC above at 1080p to 4K; players on Windows 10 and 11 up to an RTX 5070 at 1440p; Linux on
 Ubuntu 22.04 with a Radeon RX 550 (RADV), and a player's Steam Deck ([#24](../../issues/24)).
@@ -277,9 +488,12 @@ Ubuntu 22.04 with a Radeon RX 550 (RADV), and a player's Steam Deck ([#24](../..
 The port builds and runs natively on Linux, with no Wine or Proton. There is no Setup.exe on Linux: `./setup.sh`
 does the same job, and needs no RPCS3 either.
 
-Download `inFAMOUS2-port-v…-Linux-x64.zip` from the [latest release](../../releases/latest), unpack it and run
-`./setup.sh`. The first time it asks for your game folder, gets the update and firmware from Sony's servers,
-copies the game into the port's folder, builds it, then starts it. After that, `./setup.sh` just plays. Or from git:
+**The easy way:** the installer, see [Install on Linux and Steam Deck](#install-on-linux-and-steam-deck).
+
+**In a terminal:** unpack the zip and run `./setup.sh` (`./setup.sh --pgo` = Optimise for this PC). The first time it
+asks for your game folder, gets the update and firmware from Sony's servers, copies the game into the port's folder
+(`--link-game`: uses it where it is instead, no copy), builds it, then starts it. After that, `./setup.sh` just plays.
+Or from git:
 
 ```
 git clone https://github.com/SamiEnazi/infamous2-port
@@ -287,21 +501,24 @@ cd infamous2-port
 ./setup.sh                      # or: ./setup.sh --disc <your game folder>
 ```
 
-- `tools/setup.sh` lists what it needs from your distribution (a C/C++ toolchain, python3 with venv, the Vulkan
-  loader, SDL2). Unlike Windows, it downloads its build tools (LLVM 22.1.8, CMake / Ninja when the system has none)
-  and builds the engine itself: there are no prebuilt Linux tools yet.
+- **Nothing to install, on any distribution:** `tools/setup.sh` downloads its whole build environment into the
+  port's `tools-cache/` (each file pinned to a version and SHA-256 checked; about 2 GB, nothing outside the folder):
+  LLVM 22.1.8, CMake, Ninja, a portable Python 3.14, the C/C++ headers and libraries (a sysroot made of Ubuntu
+  22.04's glibc 2.35 and GCC 12 packages, so the game builds the same everywhere and runs on any glibc 2.35 or newer,
+  with the C++ library linked in), SDL2 (Valve's Steam Runtime build, put beside the game) and the Vulkan headers.
+  It checks only what cannot be downloaded: an x86-64 CPU (AVX2, or SSE4.2 for the older-processor build), glibc 2.35 or newer, a Vulkan driver and free
+  space. Unlike Windows, it builds the engine itself: there are no prebuilt Linux tools yet.
 - **Fedora, openSUSE** and other `lib64` distributions work since v0.6.0 ([#64](../../pull/64)).
 - **NixOS:** build and play inside the FHS environment in [`tools/nixos/fhs-env.nix`](tools/nixos/fhs-env.nix)
   (the commands are at the top of that file). Tested by its author on NixOS 26.05 with a Radeon 780M.
-- **Steam Deck (SteamOS 3.5 and later):** `./setup.sh` in Desktop Mode, nothing to install first (new on 18 Nov,
-  not confirmed on a Deck yet: please report how it goes in [#81](../../issues/81)). SteamOS comes
-  without the C library's headers and its system folders are read-only, so setup downloads them (12 MB, from Valve's
-  package mirror, SHA-256 checked) into the port's own `tools-cache/` ([#81](../../issues/81)). The other way still
-  works: a player built it inside an Ubuntu Distrobox container and plays it in Game Mode
-  ([#24](../../issues/24)); a game built in a container is started from that container too
-  (`distrobox enter <name> -- <port folder>/setup.sh`).
+- **Steam Deck (SteamOS 3.5 and later):** the installer or `./setup.sh` in Desktop Mode, nothing to install first,
+  the same as on any other distribution. If the build environment cannot be downloaded or does not work, setup falls
+  back to the way before it: SteamOS's own glibc, linux-api-headers and gcc packages (from Valve's package mirror,
+  SHA-256 checked; [#81](../../issues/81)). A game built inside a Distrobox container is started from that container
+  too (`distrobox enter <name> -- <port folder>/setup.sh`, [#24](../../issues/24)).
 - **v0.6.0 on Linux was built and run by us on Ubuntu 22.04 with a Radeon RX 550 (RADV)**: it installs, starts and
-  plays there (slowly: that card is the limit). No Linux frame rate is claimed. Please [report](../../issues) how it runs on
+  plays there (slowly: that card is the limit). The frame rates in this section were measured on a Steam Deck; no
+  frame rate is claimed for other Linux PCs. Please [report](../../issues) how it runs on
   your distribution and GPU.
 
 ## Updates
@@ -444,7 +661,13 @@ like this in `config.local.json` in the port's folder:
 The port is free. If you'd like to support the work, you can here: [paypal.me/samiEnazi](https://paypal.me/samiEnazi).
 Supporters and contributors are listed in the game, in **F2 → About**.
 
-Contributors: [ANewJanuary](https://github.com/ANewJanuary) (Linux setup, [#64](../../pull/64)).
+Contributors: [ANewJanuary](https://github.com/ANewJanuary) (Linux setup, [#64](../../pull/64));
+[legentus](https://github.com/legentus) (movie border fix, depth of field resolution, map panning, live mods,
+audio output, GPU light; [#137](../../pull/137), [#138](../../pull/138), [#112](../../pull/112),
+[#109](../../pull/109), [#113](../../pull/113), [#111](../../pull/111)); [karellopez](https://github.com/karellopez)
+(Steam Deck performance, [#119](../../pull/119)); [gwennocas](https://github.com/gwennocas) (the Linux controller
+crash, [#130](../../pull/130)); [Xarishark](https://github.com/Xarishark) (RecompLauncher on Linux,
+[#148](../../pull/148)); [3941701](https://github.com/3941701) (inFAMOUS 1 trophies, [#49](../../issues/49)).
 
 ## How it works
 
@@ -493,7 +716,8 @@ This port stands on other people's work:
 - **bungholio** and the [ArtemisPS3](https://github.com/bucanero/ArtemisPS3) cheat-code collection: three of the
   cheats (jump height, AI speed, enemies hold fire) are their codes for this exact game version, turned into
   menu switches, their "Hold L2 + X To Fly" code led us to the game's glide physics, and their "Have All Powers" and
-  "Can Use All Powers" codes to the game's power state (see `cheats/NOTES.md`).
+  "Can Use All Powers" codes to the game's power state (see `cheats/NOTES.md`). bungholio's RPCS3 patch "All 6
+  Karmic Boosts Are Active At The Same Time" is the cheat "All karmic boosts", re-made as a run-time hook.
 - **L_**: the RPCS3 patches "Black Lightning", "Static Thrusters - Flight" and "Static Thrusters - Fast" for this
   exact game version. On the port they are re-made as run-time hooks with the same effect (F2 → Cheats; how in
   `cheats/NOTES.md`).
@@ -512,8 +736,12 @@ This port stands on other people's work:
   - [glslang](https://github.com/KhronosGroup/glslang) (BSD-3 and others)
   - [Dear ImGui](https://github.com/ocornut/imgui) (MIT)
   - [SMAA](https://github.com/iryoku/smaa) (MIT)
-  - AMD FidelityFX FSR 1 / CAS (MIT)
+  - AMD FidelityFX FSR 1 / CAS and FSR 2 (MIT)
+  - AMD FidelityFX FSR 3.1 / 4: AMD's `amd_fidelityfx_*_vk.dll`, shipped beside the prebuilt engine, are AMD's, under
+    AMD's FidelityFX SDK license (`amd_fidelityfx_LICENSE.md` next to them), not this project's license.
   - NVIDIA FXAA 3.11
+  - NVIDIA DLSS: the port uses NVIDIA's DLSS SDK. Its `nvngx_dlss.dll`, shipped beside the prebuilt engine, is
+    NVIDIA's, under the NVIDIA DLSS SDK license (`nvngx_dlss_LICENSE.txt` next to it), not this project's license.
   - [SDL_GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB) (zlib)
   - at3_standalone (LGPL-2.1)
   - [Recomp Achievements](https://github.com/elripalda/RecompAchievements) (its own license: free for

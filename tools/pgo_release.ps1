@@ -1,0 +1,116 @@
+﻿# Dev-side PGO training for both halves of the game (inf2-perf, 2026-11-27): the ENGINE profile can go into a
+# release's prebuilt engine (PORT_ENGINE_PGO: ours, no game code in it); the MODULE profile is game-derived and
+# stays on this PC (players make their own: Setup's "Optimise for this PC", tools\pgo_train.ps1).
+#   powershell -File tools\pgo_release.ps1 [-Scenes opening,m06-evolution,...] [-Weights 2,4,...] [-Hold 100]
+#                                          [-Out work\pgo\<name>] [-Use engine|both] [-SkipGen] [-SkipTrain] [-SkipUse]
+#   Scene "flight" (2026-12-01): the thrusters flight route on a test save (main checkout work\scratch_rtfix\fly-test-1128.steps)
+#   1. gen build: rebuild_win.py --only compile with PORT_PGO=gen and PORT_ENGINE_PGO=gen -> work\port\build-gen
+#   2. one run per scene with that build (through tools\with_game_lock.ps1; one game at a time):
+#      opening = tools\fast_combat.steps (a new game: title, montage, tutorial combat);
+#      any other name = a checkpoint save in the main checkout's work\saves\<name>\gamedata (the game plays on from the save, no pad;
+#      a copy of the save, the library is never written). The counters are written every 15 s
+#      (PS3_PGO_DUMP_AT): the module's to LLVM_PROFILE_FILE, the engine's to PS3_PGO_ENGINE_FILE.
+#   3. llvm-profdata merge per binary, <Out>-mod.profdata and <Out>-eng.profdata, each scene weighted
+#      (-Weights) so every scene's total counts come out about equal. One merged profile for both binaries is
+#      NOT used: the hot/cold cut comes from the whole profile's totals, and the engine's counts (~3x the
+#      module's in the opening) would make the module's game logic look colder.
+#   4. use build. -Use engine (the default: what a release ships): PORT_ENGINE_PGO=use:<Out>-eng.profdata only, the
+#      module plain -> work\port\build-pgo-eng. Its engine goes into the release's slim assets:
+#      python -I tools\make_slim_assets.py --engine-dir work\port\build-pgo-eng --module work\port\build-pgo-eng\Infamous2Game.dll ...
+#      -Use both (dev comparisons): PORT_PGO=use:<Out>-mod.profdata as well -> work\port\build-pgo
+# Every run uses a copy of the shader cache (PS3RECOMP_VK_SHADER_CACHE; default work\scratch\vk_cache_run, which
+# must exist): never the player's %LOCALAPPDATA% cache.
+# Measured (29abb059, 2026-11-27, 13600K, fps runs alternating build by build): engine + module PGO m08 +4.4%, m07
+# +12.7%, m04 (not trained) +11.7%; the engine alone m08 +0.5%, m07 +4.5%. Details: the commit adding this file.
+# End to end (this script, defaults, 2026-11-27): 15 minutes with an up-to-date build-gen (a fresh one adds a full
+# compile); its build-pgo-eng engine at m07 161.0 -> 167.9 fps
+# (+4.3%, 1% lows 151.6 -> 159.7, 3 alternating rounds). m08's weight 16 was set for a 66 s training run; in this
+# run m08 played its full ~100 s like the others, so 4 would even it out (not measured yet).
+param(
+    [string[]]$Scenes = @("opening", "m06-evolution", "m07-bertrand", "m08-bomb-scare", "ice-tower"),
+    [string[]]$Weights = @("2", "4", "4", "16", "3"),
+    [int]$Hold = 100,
+    [string]$Out = "",
+    [string]$ShaderCache = "",
+    [ValidateSet("engine", "both")][string]$Use = "engine",
+    [switch]$SkipGen, [switch]$SkipTrain, [switch]$SkipUse
+)
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+if ($Scenes.Count -eq 1 -and $Scenes[0] -match ',') { $Scenes = $Scenes[0] -split ',' }
+# (2026-12-01) through powershell -File a list arrives as one "2,4,4" string, like -Scenes
+if ($Weights.Count -eq 1 -and $Weights[0] -match ',') { $Weights = $Weights[0] -split ',' }
+$Weights = @($Weights | ForEach-Object { [int]$_ })
+if ($Weights.Count -ne $Scenes.Count) { throw "-Weights needs one weight per scene ($($Scenes.Count))" }
+$pd = Join-Path $root "work\pgo"; New-Item -ItemType Directory -Force $pd | Out-Null
+if (-not $Out) { $Out = Join-Path $pd ("rel-{0:yyyyMMdd}" -f (Get-Date)) }
+# (2026-12-01) an absolute path: the use build runs from the build folder, where a relative -Out named nothing
+$Out = [System.IO.Path]::GetFullPath((Join-Path (Get-Location) $Out))
+if (-not $ShaderCache) { $ShaderCache = Join-Path $root "work\scratch\vk_cache_run" }
+if (-not (Test-Path $ShaderCache)) { throw "no shader cache copy at $ShaderCache (copy one there; never point this at the player's cache)" }
+$llp = Join-Path ([string](& python -I -c "import sys; sys.path.insert(0, r'$PSScriptRoot'); import port_paths; print(port_paths.get('llvm'))")).Trim() "bin\llvm-profdata.exe"
+# the game lock, fast.ps1 and the checkpoint saves of the MAIN checkout (a worktree's own work\game.lock locks nothing others see)
+$main = Split-Path -Parent ([string](& git -C $root rev-parse --path-format=absolute --git-common-dir)).Trim()
+$lock = Join-Path $main "tools\with_game_lock.ps1"
+$psx = "powershell"
+
+function Invoke-Build([string]$Dir, [string]$Pgo, [string]$EnginePgo) {
+    $cmd = "Set-Location '$root'; " +
+           "foreach (`$k in 'PORT_PGO','PORT_ENGINE_PGO','PORT_PGO_NAMES') { Remove-Item env:`$k -ErrorAction SilentlyContinue }; " +
+           "`$env:PORT_BUILD = '$root\work\port\$Dir'; `$env:PORT_ENGINE_BUILD = '$root\work\port\$Dir'; " +
+           "`$env:PORT_PGO = '$Pgo'; `$env:PORT_ENGINE_PGO = '$EnginePgo'; " +
+           "& python -I tools\rebuild_win.py --only compile; if (`$LASTEXITCODE) { throw 'build failed' }"
+    & $psx -NoProfile -ExecutionPolicy Bypass -File $lock -Who "pgo_release build $Dir" -Cmd $cmd
+    if ($LASTEXITCODE) { throw "build $Dir failed" }
+}
+
+if (-not $SkipGen) { Invoke-Build "build-gen" "gen" "gen" }
+$exe = Join-Path $root "work\port\build-gen\Infamous2Recomp.exe"
+
+if (-not $SkipTrain) {
+    $cdir = Join-Path $main "work\checkpoints"; New-Item -ItemType Directory -Force $cdir | Out-Null
+    foreach ($s in $Scenes) {
+        $mod = Join-Path $pd "$s-mod.profraw"; $eng = Join-Path $pd "$s-eng.profraw"
+        Remove-Item $mod, $eng -ErrorAction SilentlyContinue
+        $sceneEnv = ""
+        if ($s -eq "opening") { $steps = Join-Path $main "tools\fast_combat.steps" }
+        elseif ($s -eq "flight") {
+            # (2026-12-01) Static Thrusters flight over the city on a test save copy (the draw thread's busiest
+            # gameplay: ~9k draws a frame); a private route of the main checkout
+            $steps = Join-Path $main "work\scratch_rtfix\fly-test-1128.steps"
+            if (-not (Test-Path $steps)) { throw "no flight route at $steps" }
+            $sceneEnv = "`$env:PS3_CHEAT_THRUSTFLY = '1'; "
+        }
+        else {
+            if (-not (Test-Path (Join-Path $main "work\saves\$s\gamedata"))) { throw "no checkpoint work\saves\$s\gamedata" }
+            # as tools\test_from_save.ps1 makes them: anchor = the first world frame 30 s after the first present
+            $secs = 30 + $Hold + 240
+            $steps = Join-Path $cdir "pgo-$s.steps"
+            @("#! seconds $secs", "#! savefrom work\saves\$s\gamedata", "#! worldmark 30", "#! windows 2:$($Hold - 1)",
+              "anchorfile $($secs - $Hold - 10)", "at $Hold", "close") | Set-Content -Encoding ascii $steps
+        }
+        $tag = "pgo-$s-$(Get-Date -Format yyyyMMdd-HHmmss)"
+        $dump = (@(for ($t = 30; $t -lt 900; $t += 15) { $t }) -join ',')
+        $cmd = $sceneEnv + "`$env:PS3RECOMP_VK_SHADER_CACHE = '$ShaderCache'; `$env:LLVM_PROFILE_FILE = '$mod'; " +
+               "`$env:PS3_PGO_ENGINE_FILE = '$eng'; `$env:PS3_PGO_DUMP_AT = '$dump'; " +
+               "& '$main\tools\fast.ps1' -Tag $tag -Steps '$steps' -NoPictureCheck -Exe '$exe'"
+        "  train ${s}: $tag"
+        & $psx -NoProfile -ExecutionPolicy Bypass -File $lock -Who "pgo_release train $s" -Cmd $cmd | Select-Object -Last 2
+        foreach ($f in $mod, $eng) {
+            & $llp show $f *> $null
+            if ($LASTEXITCODE) { throw "$f is missing or unreadable (a write cut off by the close: run the scene again)" }
+        }
+    }
+}
+
+foreach ($b in "mod", "eng") {
+    $in = @(for ($i = 0; $i -lt $Scenes.Count; $i++) { "--weighted-input=$($Weights[$i]),$(Join-Path $pd "$($Scenes[$i])-$b.profraw")" })
+    & $llp merge -o "$Out-$b.profdata" @in
+    if ($LASTEXITCODE) { throw "merge $b failed" }
+    "  $Out-$b.profdata: " + ((& $llp show "$Out-$b.profdata" | Select-String 'Total functions|Total count') -join '; ')
+}
+
+if ($Use -eq "both") { $useDir = "build-pgo"; $modPgo = "use:$Out-mod.profdata" } else { $useDir = "build-pgo-eng"; $modPgo = "" }
+if (-not $SkipUse) { Invoke-Build $useDir $modPgo "use:$Out-eng.profdata" }
+"  done: $root\work\port\$useDir\Infamous2Recomp.exe (profiles $Out-mod.profdata / -eng.profdata)"
+

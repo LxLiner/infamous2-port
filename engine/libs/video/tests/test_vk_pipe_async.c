@@ -277,6 +277,7 @@ static void vk_sc_store(vk_sc_key key, const u32* words, u32 n)
         s_stores++;
 }
 static void vk_sc_save_async(u32 why) { (void)why; s_sc.pc_new = 0; s_sc.pc_last_save = ps3_ft_now(); }
+static int vk_sv_post(int what, u32 why) { (void)what; (void)why; return 0; }   /* no saver thread: inline saves */
 static void vk_sc_maybe_stats(const char* when) { (void)when; }
 static int vk_mrt_mode(void) { return 1; }
 static VkRenderPass vk_eng_render_pass(u32 n)

@@ -289,7 +289,7 @@ static inline void prm_clear(PadInputMap* m, int ctl, int kind, int key)
 {
     if (kind == PRM_KEY) { if (key >= 0) prm_key_put(m, ctl, (uint32_t)key, 0); }
     else if (kind == PRM_MOUSE) m->mouse[ctl] = 0;
-    else if (kind == PRM_PAD) m->pad[ctl] = 0;
+    else if (kind == PRM_PAD) m->pad[ctl] = key >= 0 && key < 32 ? m->pad[ctl] & ~(1u << key) : 0;   /* one input (GitHub #129) or all */
 }
 /* Every key of a control off. */
 static inline void prm_clear_keys(PadInputMap* m, int ctl) { memset(m->key[ctl], 0, sizeof m->key[ctl]); }
@@ -312,6 +312,44 @@ static inline int prm_bindings_equal(const PadInputMap* a, const PadInputMap* b)
  * or -1. `order` holds what the slots showed before (-1 none), so a key stays
  * in the slot it was put in; the other keys fill the empty slots by code.
  * Returns how many more keys the control has than the two shown. */
+/* GitHub #129: the two controller cells of a control, as the key cells -- the inputs it
+ * has (bit numbers, ascending), each cell keeping the one it showed (order[]); returns how
+ * many more it has beyond the two. */
+static inline int prm_pad_slots(const PadInputMap* m, int ctl, const int order[2], int out[2])
+{
+    const uint32_t bits = m->pad[ctl];
+    int used = 0;
+    out[0] = out[1] = -1;
+    for (int s = 0; s < 2; s++)
+        if (order && order[s] >= 0 && order[s] < 32 && (bits >> order[s] & 1u) && !(used >> order[s] & 1)) {
+            out[s] = order[s]; used |= 1 << order[s];
+        }
+    int extra = 0;
+    for (int b = 0; b < 32; b++) {
+        if (!(bits >> b & 1u) || (used >> b & 1)) continue;
+        if (out[0] < 0) out[0] = b;
+        else if (out[1] < 0) out[1] = b;
+        else extra++;
+    }
+    return extra;
+}
+/* GitHub #129: controller input `bit` into the cell that showed `old_bit` (-1 = an empty
+ * cell: added); the control keeps its other inputs. As a key: every other control loses
+ * `bit`, and the first of them gets `old_bit` (Swap). Returns those controls. */
+static inline uint32_t prm_assign_pad_slot(PadInputMap* m, int ctl, int bit, int old_bit)
+{
+    if (bit < 0 || bit >= 32) return 0;
+    const PrmInput in = { PRM_PAD, (uint32_t)bit };
+    const uint32_t owners = prm_owners(m, ctl, in);
+    const int first = prm_first(owners);
+    for (int c = 0; c < PIM_N_CONTROLS; c++) if (owners >> c & 1u) m->pad[c] &= ~(1u << bit);
+    if (old_bit >= 0 && old_bit < 32 && old_bit != bit) {
+        m->pad[ctl] &= ~(1u << old_bit);
+        if (first >= 0) m->pad[first] |= 1u << old_bit;
+    }
+    m->pad[ctl] |= 1u << bit;
+    return owners;
+}
 static inline int prm_key_slots(const PadInputMap* m, int ctl, const int order[2], int out[2])
 {
     int keys[128], n = 0;

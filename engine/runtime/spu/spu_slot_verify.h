@@ -19,6 +19,9 @@ static inline int spu_slot_word_stale(spu_context* ctx, unsigned slot, uint32_t 
     const uint32_t at = pc & 0x3FFFCu;
     const uint32_t off = at - ctx->resident_code[slot].lsa;
     uint32_t have, want;
+    /* The entry of a relocatable job module also checks that the module is the
+     * job's own binary (out of line, once per job start; GitHub #94). */
+    if (off == 0 && ctx->resident_code[slot].reloc) return spu_resident_slot_stale(ctx, slot, pc);
     memcpy(&have, ctx->ls + at, 4);
     memcpy(&want, vm_base + ctx->resident_code[slot].source_ea + off, 4);
     return have != want && spu_resident_slot_stale(ctx, slot, pc);

@@ -67,6 +67,7 @@
 #include <vulkan/vulkan.h>
 
 #include "vk_postfx.h"
+int vk_dlss_ready(void);   /* vk_dlss.cpp: NGX ready (the Auto upscaler picks DLSS) */
 #include "rsx_shader_spirv.h"
 #include "../../include/ps3emu/ps3_settings.h"
 
@@ -110,7 +111,8 @@
     X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) \
     X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) \
-    X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) \
+    X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) \
+    X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdClearColorImage) X(vkCmdUpdateBuffer) \
     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) \
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw)
@@ -124,7 +126,9 @@ PFX_DEVICE_FNS(PFX_DECLARE)
 static int s_set_aa      = VK_POSTFX_AA_SMAA;
 static int s_set_sharpen = 300;       /* CAS sharpness x 1000 */
 static int s_set_aniso   = 16;
-static int s_set_scale   = 4;         /* quarter steps: 4 = 1x */
+static int s_set_scale   = 12;        /* twelfths: 12 = 1x ([up] was quarter steps) */
+static int s_set_mode    = 0;         /* [up] PS3RECOMP_UPSCALE_MODE: 0 = off, else the percent */
+static int s_split       = 0;         /* [up] the post chain ran at the composite this session */
 static int s_set_up      = VK_POSTFX_UP_FSR;
 static int s_env_done;
 static int s_dev_aniso   = -1;        /* the device's limit; -1 = not known yet, 0 = none */
@@ -180,6 +184,29 @@ static int pfx_set_one(const char* name, const char* value, int from_env)
         else if (pfx_parse_num(value, &d)) goto bad;
         if (!(d >= 1.0 && d <= 4.0)) goto bad;
         vk_postfx_set_render_scale((float)d);
+    } else if (!strcmp(name, "PS3RECOMP_UPSCALE_MODE")) {
+        /* [up] the share of the window's height the game is drawn at */
+        int pct = -1;
+        if (!*value || !strcmp(value, "off") || !strcmp(value, "OFF") || !strcmp(value, "0")) pct = 0;
+        else if (!strcmp(value, "ultra")) pct = 77;
+        else if (!strcmp(value, "quality")) pct = 67;
+        else if (!strcmp(value, "balanced")) pct = 59;
+        else if (!strcmp(value, "performance")) pct = 50;
+        else if (!strcmp(value, "native") || !strcmp(value, "dlaa")) pct = 100;   /* [dlaa] anti-aliasing only */
+        else if (!pfx_parse_num(value, &d)) {
+            if (d > 0.0 && d <= 1.0) d *= 100.0;          /* 0.67 = 67 % */
+            if (d >= 50.0 && d <= 100.0) pct = (int)(d + 0.5);
+        }
+        if (pct < 0) goto bad;
+        vk_postfx_set_upscale_mode(pct);
+    } else if (!strcmp(name, "PS3RECOMP_UPSCALER")) {
+        /* [live] auto | fsr1 | fsr2 | dlss (the menu's names), or 0 (auto) / 1 / 2 / 3 */
+        const int u = (!*value || !strcmp(value, "auto") || !strcmp(value, "0")) ? 3
+                    : (!strcmp(value, "fsr1") || !strcmp(value, "fsr") || !strcmp(value, "1")) ? 0
+                    : (!strcmp(value, "fsr3") || !strcmp(value, "fsr2") || !strcmp(value, "2")) ? 1
+                    : (!strcmp(value, "dlss") || !strcmp(value, "3")) ? 2 : -1;
+        if (u < 0) goto bad;
+        vk_postfx_set_upscaler(u);
     } else {
         return -1;
     }
@@ -193,13 +220,17 @@ static int pfx_apply_aa(const char* v)      { return pfx_set_one("PS3RECOMP_AA",
 static int pfx_apply_sharpen(const char* v) { return pfx_set_one("PS3RECOMP_SHARPEN", v, 0) == 0; }
 static int pfx_apply_aniso(const char* v)   { return pfx_set_one("PS3RECOMP_ANISO", v, 0) == 0; }
 static int pfx_apply_upscale(const char* v) { return pfx_set_one("PS3RECOMP_UPSCALE", v, 0) == 0; }
+/* [live] the backend's appliers for the internal resolution / upscaler (vk_upscale_live.inc):
+ * the value parsed and stored here, the rebuild there. 0 = taken. */
+int vk_postfx_set_named(const char* name, const char* value) { pfx_env(); return pfx_set_one(name, value ? value : "", 0); }
 
 static void pfx_env(void)
 {
     if (s_env_done) return;
     s_env_done = 1;
     static const char* const names[] = { "PS3RECOMP_AA", "PS3RECOMP_SHARPEN", "PS3RECOMP_ANISO",
-                                         "PS3RECOMP_RENDER_SCALE", "PS3RECOMP_UPSCALE" };
+                                         "PS3RECOMP_RENDER_SCALE", "PS3RECOMP_UPSCALE",
+                                         "PS3RECOMP_UPSCALE_MODE" };   /* [up] read at start, not live */
     for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
         const char* v = getenv(names[k]);
         if (v) pfx_set_one(names[k], v, 1);
@@ -242,19 +273,60 @@ int vk_postfx_aniso(void)
 void vk_postfx_set_render_scale(float s)
 {
     pfx_env();
-    const int q = (int)floor(s * 4.0 + 0.5);
-    PFX_STORE(s_set_scale, q < 4 ? 4 : q > 16 ? 16 : q);
+    const int q = (int)floor(s * 12.0 + 0.5);
+    PFX_STORE(s_set_scale, q < 12 ? 12 : q > 48 ? 48 : q);
 }
 /* [res] the setting (the backend reads it once, at the engine's init) and the
- * scale it then runs at: 1 until it says otherwise. */
-static int s_scale_active = 4;        /* quarter steps */
-float vk_postfx_render_scale(void) { pfx_env(); return (float)PFX_LOAD(s_scale_active) / 4.0f; }
-float vk_postfx_render_scale_wanted(void) { pfx_env(); return (float)PFX_LOAD(s_set_scale) / 4.0f; }
+ * scale it then runs at: 1 until it says otherwise. Twelfths ([up]: 720p x
+ * 0.75 = 540p, 1440p x 0.67 = 960p need more than quarter steps); below 1x
+ * only through PS3RECOMP_UPSCALE_MODE. */
+static int s_scale_active = 12;       /* twelfths */
+float vk_postfx_render_scale(void) { pfx_env(); return (float)PFX_LOAD(s_scale_active) / 12.0f; }
+float vk_postfx_render_scale_wanted(void) { pfx_env(); return (float)PFX_LOAD(s_set_scale) / 12.0f; }
 void vk_postfx_render_scale_active(float s)
 {
-    const int q = (int)floor(s * 4.0 + 0.5);
-    PFX_STORE(s_scale_active, q < 4 ? 4 : q > 16 ? 16 : q);
+    const int q = (int)floor(s * 12.0 + 0.5);
+    PFX_STORE(s_scale_active, q < 6 ? 6 : q > 48 ? 48 : q);
 }
+/* [up] PS3RECOMP_UPSCALE_MODE (vk_postfx.h) */
+void vk_postfx_set_upscale_mode(int pct)
+{
+    pfx_env();
+    PFX_STORE(s_set_mode, pct <= 0 ? 0 : pct < 50 ? 50 : pct > 100 ? 100 : pct);
+}
+int vk_postfx_upscale_mode(void) { pfx_env(); return PFX_LOAD(s_set_mode); }
+/* [up] PS3RECOMP_UPSCALER=auto|fsr1|fsr3|dlss (the F2 menu's "Upscaler"; fsr2 = fsr3): which upscaler runs at the
+ * composite when the render size is below the window. The older test switches PS3RECOMP_UP_FSR2=1 /
+ * PS3RECOMP_UP_DLSS=1 still work. The setting: 0 = FSR 1 (the post chain), 1 = FSR 2, 2 = DLSS, 3 = Auto
+ * (the default, 2026-11-30, request: "leave it at auto and leave people to choose"): DLSS when NGX is ready
+ * (an NVIDIA RTX card), else the temporal FSR (1: AMD's FSR 3.1 / 4 through vk_ffxup.cpp, else FSR 2.2.1); the temporal paths fall back to FSR 1 by themselves when
+ * they cannot run (no camera yet, no depth view, a device without their formats: vk_upscale.inc). */
+static int s_set_upscaler = -1;      /* [live] -1 = not read yet */
+void vk_postfx_set_upscaler(int u) { PFX_STORE(s_set_upscaler, u < 0 || u > 3 ? 3 : u); }
+int vk_postfx_upscaler_setting(void)
+{
+    int u = PFX_LOAD(s_set_upscaler);
+    if (u < 0) {
+        const char* e = getenv("PS3RECOMP_UPSCALER");
+        const char* f2 = getenv("PS3RECOMP_UP_FSR2");
+        const char* dl = getenv("PS3RECOMP_UP_DLSS");
+        u = 3;
+        if (e && *e) u = (!strcmp(e, "fsr1") || !strcmp(e, "fsr") || !strcmp(e, "1")) ? 0
+                       : (!strcmp(e, "fsr3") || !strcmp(e, "fsr2") || !strcmp(e, "2")) ? 1
+                       : (!strcmp(e, "dlss") || !strcmp(e, "3")) ? 2 : 3;
+        else if (dl && *dl == '1') u = 2;
+        else if (f2 && *f2 == '1') u = 1;
+        PFX_STORE(s_set_upscaler, u);
+    }
+    return u;
+}
+int vk_postfx_upscaler(void)
+{
+    const int u = vk_postfx_upscaler_setting();
+    return u == 3 ? (vk_dlss_ready() ? 2 : 1) : u;
+}
+void vk_postfx_split_active(int on) { PFX_STORE(s_split, on ? 1 : 0); }
+int vk_postfx_split(void) { return PFX_LOAD(s_split); }
 
 /* ---- [wide] PS3RECOMP_ASPECT (docs/WIDESCREEN.md) -------------------------
  * The shape of the picture, decided once: the title's game patch asks first
@@ -890,6 +962,12 @@ void vk_postfx_device_features(const VkPhysicalDeviceFeatures* have, VkPhysicalD
 {
     pfx_env();
     want->samplerAnisotropy = have->samplerAnisotropy;
+    {   /* [up] FSR 2's storage images (vk_fsr2.inc); [live] whatever the choice at start: it may change in the game */
+      {
+          want->shaderStorageImageExtendedFormats = have->shaderStorageImageExtendedFormats;
+          want->shaderStorageImageReadWithoutFormat = have->shaderStorageImageReadWithoutFormat;
+          want->shaderStorageImageWriteWithoutFormat = have->shaderStorageImageWriteWithoutFormat;
+      } }
     if (!have->samplerAnisotropy) s_dev_aniso = 0;
 }
 
@@ -958,7 +1036,7 @@ int vk_postfx_init(VkInstance inst, VkPhysicalDevice phys, VkDevice dev,
         static const char* const aa_name[] = { "off", "FXAA 3.11", "SMAA 1x" };
         PFX_LOG("AA %s, CAS sharpen %.2f, anisotropic %dx (device max %d), render scale setting %.2fx\n",
                 aa_name[vk_postfx_aa()], (double)vk_postfx_sharpen(), vk_postfx_aniso(), s_dev_aniso,
-                (double)PFX_LOAD(s_set_scale) / 4.0);
+                (double)PFX_LOAD(s_set_scale) / 12.0);
     }
     return 0;
 }
@@ -971,9 +1049,13 @@ static void pfx_free_targets(void)
     P.src_view = VK_NULL_HANDLE;
 }
 
+static void mv_shutdown(void);   /* [up] vk_motion.inc */
+static void fsr2_shutdown(void); /* [up] vk_fsr2.inc */
 void vk_postfx_shutdown(void)
 {
     if (!P.dev) return;
+    mv_shutdown();
+    fsr2_shutdown();
     pfx_free_targets();
     pfx_image_destroy(&P.out);
     pfx_image_destroy(&P.up);
@@ -1151,10 +1233,14 @@ static void pfx_prof_collect(void)
     }
 }
 
+static int s_in_split;   /* [up] inside vk_postfx_apply_split (one thread at a time: the backend's recorder) */
 int vk_postfx_apply(VkCommandBuffer cmd, VkImage src, VkImageView src_view, uint32_t w, uint32_t h,
                     uint32_t dst_w, uint32_t dst_h, VkImage* out, uint32_t* out_w, uint32_t* out_h)
 {
     if (!P.ok || !src || !src_view || !w || !h || !dst_w || !dst_h) return 0;
+    /* [up] the chain already ran at the composite (vk_upscale.inc): the frame
+     * the present gets is the window's size, HUD included -- left as it is */
+    if (PFX_LOAD(s_split) && !s_in_split) return 0;
     int aa = vk_postfx_aa();
     if (aa && P.aa_disabled[aa]) aa = VK_POSTFX_AA_OFF;
     const float sharp = vk_postfx_sharpen();
@@ -1265,4 +1351,17 @@ int vk_postfx_apply(VkCommandBuffer cmd, VkImage src, VkImageView src_view, uint
     *out = cur; *out_w = ow; *out_h = oh;
     return 1;
 }
+/* [up] the chain at the game's composite (vk_upscale.inc): the frame w x h,
+ * the window's dst_w x dst_h; the present's own call is then nothing. */
+int vk_postfx_apply_split(VkCommandBuffer cmd, VkImage src, VkImageView src_view, uint32_t w, uint32_t h,
+                          uint32_t dst_w, uint32_t dst_h, VkImage* out, uint32_t* out_w, uint32_t* out_h)
+{
+    s_in_split = 1;
+    const int r = vk_postfx_apply(cmd, src, src_view, w, h, dst_w, dst_h, out, out_w, out_h);
+    s_in_split = 0;
+    return r;
+}
 #endif /* PS3RECOMP_RSX_VULKAN */
+
+#include "vk_motion.inc"   /* [up] camera motion vectors */
+#include "vk_fsr2.inc"     /* [up] FSR 2.2.1 */

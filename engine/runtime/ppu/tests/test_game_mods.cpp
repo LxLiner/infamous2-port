@@ -53,6 +53,9 @@ extern "C" void ps3_host_restart(const char*) { g_restarts++; }
 #include "../ppu_fs_mods.h"
 #include "../../../libs/video/mod_preview.h"
 
+/* the live mods' guest memory and write tracker (the engine's; none here: live_pass does nothing) */
+extern "C" { uint8_t* vm_base = nullptr; void (*g_vm_host_io_hook)(uint32_t, uint32_t, int) = nullptr; }
+
 using namespace gmods;
 
 static int g_fail, g_pass;

@@ -224,7 +224,8 @@ extern "C" int rsx_glsl_to_spirv(const char* glsl, int stage,
         put_log(log, log_size, "bad arguments", nullptr);
         return -1;
     }
-    if (stage != RSX_SHADER_STAGE_VERTEX && stage != RSX_SHADER_STAGE_FRAGMENT) {
+    if (stage != RSX_SHADER_STAGE_VERTEX && stage != RSX_SHADER_STAGE_FRAGMENT &&
+        stage != RSX_SHADER_STAGE_COMPUTE) {
         put_log(log, log_size, "unknown shader stage", nullptr);
         return -1;
     }
@@ -234,7 +235,8 @@ extern "C" int rsx_glsl_to_spirv(const char* glsl, int stage,
     }
 
     const EShLanguage lang = (stage == RSX_SHADER_STAGE_VERTEX) ? EShLangVertex
-                                                                : EShLangFragment;
+                           : (stage == RSX_SHADER_STAGE_COMPUTE) ? EShLangCompute   /* [up] FSR 2's passes */
+                                                                 : EShLangFragment;
     const EShMessages msgs = (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules);
 
     glslang::TShader shader(lang);

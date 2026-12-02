@@ -1,0 +1,39 @@
+From: SamiEnazi <85966743+SamiEnazi@users.noreply.github.com>
+Subject: [PATCH] upscale: this game's final composite program at any aspect, for PS3RECOMP_UPSCALE_MODE
+
+PS3_ASPECT_HUD_AFTER (fp 136d0d1989147bd8, the pass that writes the 3D frame
+into the display buffer) was set only for a wide picture. The toolkit's
+upscaler (vk_upscale.inc) splits there at 16:9 too: the game at a share of
+the window, FSR 1 at the composite, the HUD after it at the window's size.
+The wide HUD pin still reads the variable only when the picture is wide,
+so nothing else changes. Map: work\maps\upscale.md.
+diff --git a/game_patches.cpp b/game_patches.cpp
+index de16cf4..8a71860 100644
+--- a/game_patches.cpp
++++ b/game_patches.cpp
+@@ -217,6 +217,25 @@ extern "C" void infamous2_aspect_game_set_old(unsigned w, unsigned h) { (void)w;
+ #endif
+ extern "C" void infamous2_apply_aspect(const char* elf_path)
+ {
++    /* [up] this game's final composite (fp 136d0d1989147bd8) at any aspect: the
++     * toolkit's PS3RECOMP_UPSCALE_MODE draws the HUD after it at the window's size
++     * (vk_upscale.inc); the wide HUD pin reads it only when the picture is wide. */
++    if (!getenv("PS3_ASPECT_HUD_AFTER")) {
++#if defined(_WIN32)
++        _putenv_s("PS3_ASPECT_HUD_AFTER", "136d0d1989147bd8");
++#else
++        setenv("PS3_ASPECT_HUD_AFTER", "136d0d1989147bd8", 0);
++#endif
++    }
++    /* [up] the renderer's camera (sub_355290's two slots, upscale.md section 3): the
++     * toolkit's camera motion vectors read it when asked (PS3RECOMP_UP_MV) */
++    if (!getenv("PS3_UP_CAMERA")) {
++#if defined(_WIN32)
++        _putenv_s("PS3_UP_CAMERA", "0x00A94600");
++#else
++        setenv("PS3_UP_CAMERA", "0x00A94600", 0);
++#endif
++    }
+     unsigned n = 16u, d = 9u;
+     if (!vm_base || !ps3_aspect_wanted(&n, &d) || !n || !d) return;
+     const double a = (double)n / (double)d;

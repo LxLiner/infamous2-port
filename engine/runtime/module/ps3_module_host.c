@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps3emu/ps3_module.h"
+#include "ps3emu/ps3_cpu.h"
 #include "ps3_module_vars.h"   /* (force-included as well; the guard makes it once) */
 
 #if defined(_WIN32)
@@ -241,6 +242,69 @@ static void static_tls_restart(void)
 }
 #endif
 
+/* (cpu-compat, 2026-11-30) Which module file this processor can run, next to the exe
+ * (ps3emu/ps3_cpu.h): the x86-64-v3 one, or the v2 one without AVX2. Never loads the v3 file on a
+ * processor without AVX2: its DLL entry and constructors would already crash. 0 = a message was
+ * shown. */
+static int module_file_exists(const char* name)
+{
+#if defined(_WIN32)
+    wchar_t w[MAX_PATH * 2];
+    DWORD n = GetModuleFileNameW(NULL, w, (DWORD)(sizeof w / sizeof w[0]));
+    while (n && w[n - 1] != L'\\' && w[n - 1] != L'/') --n;
+    w[n] = 0;
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, w + n, (int)(sizeof w / sizeof w[0]) - (int)n);
+    return GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES;
+#else
+    char p[PATH_MAX + 64];
+    ssize_t n = readlink("/proc/self/exe", p, PATH_MAX);
+    if (n < 0) n = 0;
+    while (n && p[n - 1] != '/') --n;
+    snprintf(p + n, sizeof p - (size_t)n, "%s", name);
+    return access(p, F_OK) == 0;
+#endif
+}
+
+static const char* pick_module_file(void)
+{
+    ps3_cpu_require_engine();   /* (already done before main; below v2 it never returns) */
+    const ps3_cpu_info* c = ps3_cpu_get();
+    const char* isa = getenv("PS3_MODULE_ISA");
+    const int force_v2 = isa && !strcmp(isa, "v2");
+    const int has_v3 = module_file_exists(PS3_MODULE_FILE), has_v2 = module_file_exists(PS3_MODULE_FILE_V2);
+    if (c->level >= 3 && !force_v2) {
+        if (has_v3 || !has_v2) return PS3_MODULE_FILE;   /* (missing: the usual message) */
+        fprintf(stderr, "[cpu] %s is not there: the x86-64-v2 module %s instead (slower)\n", PS3_MODULE_FILE, PS3_MODULE_FILE_V2);
+        return PS3_MODULE_FILE_V2;
+    }
+    if (has_v2) {
+        fprintf(stderr, "[cpu] game module for x86-64-v2 (no AVX2): %s%s\n", PS3_MODULE_FILE_V2,
+                force_v2 ? " (PS3_MODULE_ISA=v2)" : "");
+        return PS3_MODULE_FILE_V2;
+    }
+    if (force_v2 && c->level >= 3) {
+        snprintf(s_why, sizeof s_why, "PS3_MODULE_ISA=v2, but %s was not built (tools/build_module.py --isa v2)", PS3_MODULE_FILE_V2);
+        fail_message(PS3_MODULE_FILE_V2);
+        return 0;
+    }
+    char msg[1400];
+    snprintf(msg, sizeof msg,
+             "This processor cannot run the game module that was built (it needs AVX2 and FMA3).\n\n"
+             "Processor: %s\nMissing: %s\n\n"
+             "Run Setup again: on this PC it builds the version for processors without AVX2 (%s). "
+             "It runs slower, but it runs.",
+             c->brand, c->missing_v3, PS3_MODULE_FILE_V2);
+    fprintf(stderr, "[cpu] FAILED: no module for this processor without AVX2 (no %s)\n", PS3_MODULE_FILE_V2);
+    fflush(stderr);
+#if defined(_WIN32)
+    const char* quiet = getenv("PS3_NO_MSGBOX");
+    if (!(quiet && *quiet == '1')) MessageBoxA(NULL, msg, "inFAMOUS 2 port", MB_OK | MB_ICONERROR);
+#else
+    fprintf(stderr, "%s\n", msg);
+#endif
+    return 0;
+}
+
 int ps3_module_attach(void)
 {
     if (s_mod) return 0;
@@ -250,6 +314,8 @@ int ps3_module_attach(void)
         return -1;
     }
     const char* env = getenv("PS3_GAME_MODULE");
+    const char* file = 0;
+    if (!(env && *env) && (file = pick_module_file()) == 0) return -1;
 #if defined(_WIN32)
     wchar_t wpath[MAX_PATH * 2];
     if (env && *env) {
@@ -258,7 +324,7 @@ int ps3_module_attach(void)
         DWORD n = GetModuleFileNameW(NULL, wpath, (DWORD)(sizeof wpath / sizeof wpath[0]));
         while (n && wpath[n - 1] != L'\\' && wpath[n - 1] != L'/') --n;
         wpath[n] = 0;
-        MultiByteToWideChar(CP_UTF8, 0, PS3_MODULE_FILE, -1, wpath + n, (int)(sizeof wpath / sizeof wpath[0]) - (int)n);
+        MultiByteToWideChar(CP_UTF8, 0, file, -1, wpath + n, (int)(sizeof wpath / sizeof wpath[0]) - (int)n);
     }
     char upath[MAX_PATH * 4];
     WideCharToMultiByte(CP_UTF8, 0, wpath, -1, upath, (int)sizeof upath, NULL, NULL);
@@ -281,7 +347,7 @@ int ps3_module_attach(void)
         if (n < 0) n = 0;
         while (n && upath[n - 1] != '/') --n;
         upath[n] = 0;
-        snprintf(upath + n, sizeof upath - (size_t)n, "%s", PS3_MODULE_FILE);
+        snprintf(upath + n, sizeof upath - (size_t)n, "%s", file);
     }
     void* h = dlopen(upath, RTLD_NOW | RTLD_LOCAL);
     if (!h) {

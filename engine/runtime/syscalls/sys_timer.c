@@ -17,6 +17,7 @@
  * -----------------------------------------------------------------------*/
 sys_timer_info g_sys_timers[SYS_TIMER_MAX];
 #include "../../include/ps3emu/ps3_limits.h"   /* PS3RECOMP_LIMITS: runtime gauges */
+extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
 static ps3_lim s_lim_timer = PS3_LIM_INIT("timer", SYS_TIMER_MAX);
 
 #ifdef _WIN32
@@ -71,7 +72,116 @@ static uint64_t ppu_timebase_raw(void);
  * At 100 the cost is one load and a compare. */
 volatile int ps3_tb_scale_pct = 100;
 
+/* (deck) PS3_TB_FRAMESTEP_US=<us>: a benchmark clock. Once armed (ppu_timebase_framestep_arm,
+ * from the pad route's anchor), the guest timebase stops following real time: every flip request
+ * (ppu_timebase_frame_tick, cellGcmSys.c) moves it on by exactly <us>, and each read in between
+ * by one tick (so it stays strictly increasing and a loop polling it still sees time pass). A
+ * title that steps its simulation by the mftb delta of its main loop (inFAMOUS 2) then steps by
+ * <us> per frame whatever the host's frame rate, and a recorded route replayed on the same clock
+ * (cellPad.c) takes the same path in every run. Off (unset) = nothing changes. */
+static uint64_t s_fs_ticks;                /* the step in timebase ticks; 0 = off */
+static _Atomic int s_fs_armed;
+static _Atomic uint64_t s_fs_now;          /* the virtual timebase, once armed */
+static _Atomic uint64_t s_fs_base;         /* the current frame's start (written by the flip thread) */
+static _Atomic uint64_t s_fs_flip_real;    /* the real timebase at the last flip (or the arming) */
+/* No flip for this long (real time): the virtual clock flows with real time from the frame's start on,
+ * until the next flip. A guest thread that waits for a deadline on mftb while the frame it waits on never
+ * comes (no flip, so no time) would otherwise wait forever. Frames this slow are hitches, not the
+ * benchmark's frames, so the stepped frames stay exact. */
+#define FS_STALL_TICKS (PS3_TIMEBASE_FREQ / 10)    /* 100 ms */
+static uint64_t ppu_timebase_now_real(void);
+
+/* (main1) PS3_TB_FRAMESTEP_IDLE_US=<us> (default 0 = off): a timed wait of the frame's own thread. The
+ * frame-stepped clock stands still inside a frame, so a guest wait for an mftb deadline inside a frame (inFAMOUS 2's
+ * 0xB1388: deadline = mftb + f x 1/30 s, usleep(3) polls until then unless three flags of its object allow an early
+ * exit) could only end by the 100 ms stall rule above: the street bench's fixed ~120 ms frames at guest 8 / 10 /
+ * 16-17 s. With this set, the thread that flips (the frame's producer), once it has polled with sleeps and mftb reads
+ * for longer than <us> real time in one frame, sees the clock flow with real time from the start of those polls, so
+ * the wait ends after its own length, as on the real clock. Shorter waits (and every other thread) see the stepped
+ * clock as before. Real clock (no PS3_TB_FRAMESTEP_US): nothing changes. */
+static uint64_t s_fs_idle_ticks;               /* 0 = off */
+static _Atomic uint64_t s_fs_flip_thr;         /* the flipping PPU thread's id + 1 */
+static PPU_THREAD_LOCAL uint64_t t_run_r0, t_run_v0, t_run_last, t_run_base;   /* this thread's sleep-poll run */
+static PPU_THREAD_LOCAL uint32_t t_run_reads;  /* mftb reads right after its sleeps */
+#define FS_RUN_GAP_TICKS (PS3_TIMEBASE_FREQ / 1000)   /* a run ends after 1 ms without a sleep */
+#define FS_POLL_TICKS (PS3_TIMEBASE_FREQ / 3333)      /* a read within 300 us of a sleep's end polls the clock */
+#define FS_POLL_MIN 8                                 /* clock polls before a run counts as a wait on time */
+
+static void ppu_fs_env(void)
+{
+    static _Atomic int done;
+    if (atomic_load_explicit(&done, memory_order_acquire)) return;
+    const char* e = getenv("PS3_TB_FRAMESTEP_US");
+    if (e && atoll(e) > 0) s_fs_ticks = (uint64_t)atoll(e) * PS3_TIMEBASE_FREQ / 1000000ull;
+    const char* ie = getenv("PS3_TB_FRAMESTEP_IDLE_US");
+    if (s_fs_ticks && ie && atoll(ie) > 0) {
+        s_fs_idle_ticks = (uint64_t)atoll(ie) * PS3_TIMEBASE_FREQ / 1000000ull;
+        fprintf(stderr, "[timer] PS3_TB_FRAMESTEP_IDLE_US=%lld: the flipping thread's timed waits over that long see real time\n",
+                atoll(ie));
+    }
+    atomic_store_explicit(&done, 1, memory_order_release);
+}
+int ppu_timebase_framestep_arm(void)
+{
+    ppu_fs_env();
+    if (!s_fs_ticks) return 0;
+    if (!atomic_load(&s_fs_armed)) {
+        const uint64_t r = ppu_timebase_now_real();
+        atomic_store(&s_fs_base, r);
+        atomic_store(&s_fs_flip_real, r);
+        atomic_store(&s_fs_now, r);
+        atomic_store(&s_fs_armed, 1);
+        fprintf(stderr, "[timer] PS3_TB_FRAMESTEP_US: the guest clock moves %llu ticks per flip from now\n",
+                (unsigned long long)s_fs_ticks);
+    }
+    return 1;
+}
+void ppu_timebase_frame_tick(void)
+{
+    if (!atomic_load_explicit(&s_fs_armed, memory_order_relaxed)) return;
+    if (s_fs_idle_ticks && g_active_ctx) atomic_store_explicit(&s_fs_flip_thr, g_active_ctx->thread_id + 1, memory_order_relaxed);
+    /* the next frame starts a step after this one, or where a stalled clock already got to */
+    uint64_t cur = atomic_load(&s_fs_now);
+    uint64_t base = atomic_load(&s_fs_base) + s_fs_ticks;
+    if (base < cur) base = cur;
+    atomic_store(&s_fs_base, base);
+    atomic_store(&s_fs_flip_real, ppu_timebase_now_real());
+    while (cur < base && !atomic_compare_exchange_weak(&s_fs_now, &cur, base)) { }
+}
+/* the clock the pad route uses: the virtual one once armed, in microseconds (0 = not armed) */
+uint64_t ppu_timebase_framestep_us(void)
+{
+    if (!atomic_load_explicit(&s_fs_armed, memory_order_acquire)) return 0;
+    return atomic_load(&s_fs_now) * 1000000ull / PS3_TIMEBASE_FREQ;
+}
+
 uint64_t ppu_timebase_now(void)
+{
+    if (__builtin_expect(atomic_load_explicit(&s_fs_armed, memory_order_relaxed), 0)) {
+        uint64_t v = atomic_fetch_add(&s_fs_now, 1) + 1;
+        const uint64_t r = ppu_timebase_now_real(), lf = atomic_load(&s_fs_flip_real);
+        if (__builtin_expect(s_fs_idle_ticks != 0, 0) && t_run_r0 && t_run_base == atomic_load(&s_fs_base) &&
+            (int64_t)(r - t_run_last) < (int64_t)FS_POLL_TICKS && ++t_run_reads >= FS_POLL_MIN &&
+            r - t_run_r0 > s_fs_idle_ticks) {
+            /* (main1) the frame's thread has polled the clock between sleeps for longer than IDLE (a wait on time,
+             * not on another thread: 0x13ACE8's wait for the RSX sleeps without reading the clock): real time flows */
+            const uint64_t floor = t_run_v0 + (r - t_run_r0);
+            uint64_t cur = v;
+            while (cur < floor && !atomic_compare_exchange_weak(&s_fs_now, &cur, floor)) { }
+            if (v < floor) v = floor;
+        }
+        if (r > lf + FS_STALL_TICKS) {                     /* a stall: real time from the frame's start */
+            const uint64_t floor = atomic_load(&s_fs_base) + (r - lf - FS_STALL_TICKS);
+            uint64_t cur = v;
+            while (cur < floor && !atomic_compare_exchange_weak(&s_fs_now, &cur, floor)) { }
+            if (v < floor) v = floor;
+        }
+        return v;
+    }
+    return ppu_timebase_now_real();
+}
+
+static uint64_t ppu_timebase_now_real(void)
 {
     static int env_done;
     if (!env_done) {
@@ -148,9 +258,134 @@ static void write_be64(uint32_t addr, uint64_t val)
  *
  * r3 = microseconds
  * -----------------------------------------------------------------------*/
+/* (main1) PS3_TB_FRAMESTEP_IDLE_US: the flipping thread's sleep-poll run (see above) */
+static void fs_note_sleep(const ppu_context* ctx, uint64_t usec)
+{
+    if (!atomic_load_explicit(&s_fs_armed, memory_order_relaxed) ||
+        ctx->thread_id + 1 != atomic_load_explicit(&s_fs_flip_thr, memory_order_relaxed)) return;
+    const uint64_t r = ppu_timebase_now_real(), base = atomic_load(&s_fs_base);
+    if (!t_run_r0 || t_run_base != base || (int64_t)(r - t_run_last) >= (int64_t)FS_RUN_GAP_TICKS) {
+        t_run_r0 = r; t_run_v0 = atomic_load(&s_fs_now); t_run_base = base; t_run_reads = 0;
+    }
+    t_run_last = r + usec * PS3_TIMEBASE_FREQ / 1000000ull;   /* the sleep's expected end */
+}
+
+int (*volatile g_ps3_usleep_hook)(ppu_context* ctx, uint64_t usec);
+/* With PS3_LABEL_WAKE on: called when the RSX writes one of its labels (libs/spurs/wws_runner.c sets it while
+ * perf064's kick-wake owns the light kicker's sleeps, so the kicker re-polls on the label write as well as on
+ * the main thread's wait). NULL otherwise. */
+void (*volatile g_ps3_label_wake_hook)(void);
+
+/* (input-c4) PS3_INPUT_PACE=2 (libs/input/cellPad.c): sees every guest usleep's return address, to
+ * time the game's waits for the draw engine (0x13ACE8, 0x350CE0). NULL unless that mode is on. */
+typedef void (*ps3_usleep_note_fn)(unsigned lr, unsigned long long usec);
+ps3_usleep_note_fn g_ps3_usleep_note;
+
+/* (input-c4, C6 in work/maps/input-latency.md) PS3_LABEL_WAKE (on; =0 off): a guest thread that polls for
+ * an RSX label with blind sleeps re-polls as soon as the RSX writes that label.
+ * inFAMOUS 2's SPU Light Task Kicker (0x350C2C) waits for labels 0x850/0x860 (the RSX's "copies
+ * done") with usleep(900) polls before it kicks the light job, and the draw engine then blocks on
+ * the job's labels 0x870/0x890 (~0.9 ms a frame, PS3_FTRACE SEMA spans): the poll slop is draw-
+ * engine time. Sleeps of >= 500 us whose lr is in PS3_LABEL_WAKE_LR (hex, default 350C54,350C88:
+ * the kicker's two sleep sites) end at their deadline as before (high-resolution timer, then a
+ * spin to the exact time) or as soon as the RSX writes one of PS3_LABEL_WAKE_OFF (hex label
+ * offsets, default 850,860) -- ps3_label_written, called from rsx_commands.c. The guest sees a
+ * sleep that ended early: the same poll it would make later, made when its condition came true.
+ * On by default (=0 off) since the map's C6 A/B: GPU-bound city (PS3RECOMP_RENDER_SCALE=4) fps
+ * +4.5%, 1% low +9%, the 0x890 wait 0.73 -> 0.29 ms a frame; gameplay and 4c/8t not worse. The
+ * default sites are inFAMOUS 2's (EBOOT v1.04) -- another title sets PS3_LABEL_WAKE=0 or its own. */
+enum { LW_MAX = 4 };
+static int s_lw_on = -1;
+static uint32_t s_lw_lr[LW_MAX], s_lw_off[LW_MAX];
+static unsigned s_lw_nlr, s_lw_noff;
+static volatile long long s_lw_wakes, s_lw_sleeps;
+#ifdef _WIN32
+static HANDLE s_lw_ev;
+#endif
+static unsigned lw_parse(const char* e, const char* def, uint32_t* out)
+{
+    unsigned n = 0;
+    const char* q = (e && *e) ? e : def;
+    while (*q && n < LW_MAX) {
+        char* end; const unsigned long v = strtoul(q, &end, 16);
+        if (end == q) break;
+        if (v) out[n++] = (uint32_t)v;
+        q = end; while (*q == ',' || *q == ' ') q++;
+    }
+    return n;
+}
+static void lw_init(void)
+{
+    const char* e = getenv("PS3_LABEL_WAKE");
+    int on = !(e && e[0] == '0');
+#ifdef _WIN32
+    if (on) s_lw_ev = CreateEventW(NULL, FALSE, FALSE, NULL);   /* auto-reset: one re-poll per write */
+    if (!s_lw_ev) on = 0;
+#else
+    on = 0;   /* not on Linux yet: the sleep below is the Windows timer path */
+#endif
+    s_lw_nlr = lw_parse(getenv("PS3_LABEL_WAKE_LR"), "350C54,350C88", s_lw_lr);
+    s_lw_noff = lw_parse(getenv("PS3_LABEL_WAKE_OFF"), "850,860", s_lw_off);
+    if (!s_lw_nlr || !s_lw_noff) on = 0;
+    fprintf(stderr, "[sys_timer] PS3_LABEL_WAKE: %s\n", on ? "on: the light kicker's polls wake on the RSX's labels 0x850/0x860"
+                                                          : "off (=0, or not Windows): the light kicker's polls sleep their full time");
+    s_lw_on = on;
+}
+void ps3_label_written(uint32_t off)
+{
+    if (s_lw_on <= 0) return;
+    for (unsigned i = 0; i < s_lw_noff; i++)
+        if (s_lw_off[i] == off) {
+#ifdef _WIN32
+            SetEvent(s_lw_ev);
+#endif
+            { void (*const h)(void) = g_ps3_label_wake_hook; if (h) h(); }   /* kick-wake's event too */
+            return;
+        }
+}
+long long ps3_label_wake_stats(long long* sleeps) { if (sleeps) *sleeps = s_lw_sleeps; return s_lw_wakes; }
+static int lw_sleep(const ppu_context* ctx, uint64_t usec)
+{
+    if (usec < 500) return 0;
+    const uint32_t lr = (uint32_t)ctx->lr;
+    unsigned i = 0;
+    while (i < s_lw_nlr && s_lw_lr[i] != lr) i++;
+    if (i == s_lw_nlr) return 0;
+#ifdef _WIN32
+    ensure_qpc_init();
+    static __declspec(thread) HANDLE t_tm;
+    if (!t_tm) t_tm = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!t_tm) return 0;
+    LARGE_INTEGER t0, now; QueryPerformanceCounter(&t0);
+    const int64_t deadline = t0.QuadPart + (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
+    s_lw_sleeps++;
+    { static int64_t t_log; static long long l_s, l_w;
+      if (!t_log) t_log = t0.QuadPart;
+      else if (t0.QuadPart - t_log >= 10 * s_qpc_freq.QuadPart) {
+          fprintf(stderr, "[sys_timer] C6 10 s: light kicker sleeps %lld, ended by an RSX label %lld\n",
+                  s_lw_sleeps - l_s, s_lw_wakes - l_w);
+          l_s = s_lw_sleeps; l_w = s_lw_wakes; t_log = t0.QuadPart; } }
+    LARGE_INTEGER due; due.QuadPart = -((LONGLONG)(usec - 250) * 10);   /* the timer wakes ~250 us early, */
+    if (!SetWaitableTimer(t_tm, &due, 0, NULL, NULL, FALSE)) return 0;
+    HANDLE hs[2] = { s_lw_ev, t_tm };
+    if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0) { s_lw_wakes++; CancelWaitableTimer(t_tm); return 1; }
+    for (;;) {                                                           /* then a spin to the exact time */
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= deadline) break;
+        if (WaitForSingleObject(s_lw_ev, 0) == WAIT_OBJECT_0) { s_lw_wakes++; break; }
+        for (int k = 0; k < 16; k++) YieldProcessor();
+    }
+    return 1;
+#else
+    (void)usec; return 0;
+#endif
+}
+
 int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
+    if (__builtin_expect(g_ps3_usleep_note != 0, 0)) g_ps3_usleep_note((unsigned)ctx->lr, (unsigned long long)usec);
+    if (__builtin_expect(s_fs_idle_ticks != 0, 0)) fs_note_sleep(ctx, usec);
     { extern unsigned long long ps3_qpc_us(void);
       static int n=0; if (PS3_LOG_FIRST(n, 60))
         fprintf(stderr, "[WAIT] t=%lluus timer_usleep(%llu us) lr=0x%08llX cia=0x%08llX\n", ps3_qpc_us(),
@@ -288,6 +523,15 @@ int64_t sys_timer_usleep(ppu_context* ctx)
       if (_ps > 0 && usec == 1000) { _ps--;
         extern void ppu_log_host_chain(const char*);
         ppu_log_host_chain("usleep1ms"); } }
+
+    /* (C6) PS3_LABEL_WAKE: read once (ps3_label_written does nothing before this) */
+    if (__builtin_expect(s_lw_on < 0, 0)) lw_init();
+    /* A title's own pacing of a guest thread's sleeps (perf064: inFAMOUS 2's light-task kicker,
+     * libs/spurs/wws_runner.c "kick-wake", which also wakes on C6's labels): 1 = it slept for the guest. */
+    { int (*const h)(ppu_context*, uint64_t) = g_ps3_usleep_hook;
+      if (h && h(ctx, usec)) return CELL_OK; }
+    /* (C6) without kick-wake (PS3_KICK_WAKE=0): the light kicker's polls end when the RSX writes their label */
+    if (s_lw_on > 0 && lw_sleep(ctx, usec)) return CELL_OK;
 
 #ifdef _WIN32
     /* PS3_USLEEP_EARLY_US=<m> (default 250; 0 = the two timer paths below as they

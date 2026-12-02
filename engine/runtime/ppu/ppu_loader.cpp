@@ -2541,7 +2541,29 @@ extern "C" uint8_t* ppu_vm_reserve(uint64_t size)
     if (e && e[0] && strcmp(e, "0")) {
         if (uint8_t* b = ppu_vm_reserve_large(size, e)) return b;
     }
-    return (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)size, MEM_RESERVE, PAGE_READWRITE);
+    /* (GitHub #99) Above 4 GB, 4 GB aligned, when the address space allows: HLE entries take string and struct
+     * arguments as raw register values and treat a value below 4 GB as a guest address (savedata_host_str,
+     * cellRtc, ...). A window Windows placed below 4 GB (it changes per launch) made a pointer already translated
+     * into it look like a guest address again: the autosave's folder name came out empty now and then. */
+    {
+        const char* pe = getenv("PS3_VM_HIGH");
+        if (!(pe && pe[0] == '0')) {
+            for (uint64_t k = 1; k <= 64; k++) {
+                void* want = (void*)(uintptr_t)(k << 32);
+                if (void* b = VirtualAlloc(want, (SIZE_T)size, MEM_RESERVE, PAGE_READWRITE)) {
+                    if (b == want) {
+                        fprintf(stderr, "[ppu-mem] guest window at %p (above 4 GB, PS3_VM_HIGH)\n", b);
+                        return (uint8_t*)b;
+                    }
+                    VirtualFree(b, 0, MEM_RELEASE);
+                }
+            }
+            fprintf(stderr, "[ppu-mem] no free 4 GB-aligned place above 4 GB for the guest window: Windows picks it\n");
+        }
+    }
+    uint8_t* w = (uint8_t*)VirtualAlloc(nullptr, (SIZE_T)size, MEM_RESERVE, PAGE_READWRITE);
+    fprintf(stderr, "[ppu-mem] guest window at %p (placed by Windows)\n", (void*)w);
+    return w;
 #else
     (void)size;
     return nullptr;
@@ -2915,7 +2937,7 @@ extern "C" int ppu_native_memset(ppu_context* ctx)
  * uses (tools/ppu_fastpath.py). Neither file = nothing registers and these do nothing. */
 #include "../../include/ps3emu/ppu_hooks.h"
 extern "C" { PS3_MV_DEF(volatile uint8_t, g_ppu_patch, [256], ) }   /* (slim split) the game module's copy once bound: ps3_module_vars.h */
-enum { PPU_HOOK_MAX = 64 };
+enum { PPU_HOOK_MAX = 256 };   /* (2026-11-29) was 64: the lift has 79 slots now -- 15 were dropped silently (cheats, FOV, the render thread's fences) */
 static struct { uint32_t addr; ppu_hook_fn volatile* slot; } s_ppu_hooks[PPU_HOOK_MAX];
 static int s_ppu_hook_n;
 static uint8_t s_ppu_patch_lifted[256];
@@ -4005,6 +4027,7 @@ extern "C" int lv2_try_syscall(ppu_context* ctx);
  * rest are dispatched to the real lv2 table, and only genuinely-unregistered
  * numbers fall through to the return-CELL_OK stub. */
 extern "C" void ppu_prof_stamp(void* ctx, unsigned lr);
+extern "C" void ppu_prof_stamp_ra(void* ctx, void* ra);   /* (mes) sys_ppu_thread.c */
 /* cellGcmSys.c, when linked. ppu_hle.cpp already holds a weak reference, and
  * under COFF a second weak declaration emits a second fallback definition, so
  * every port failed to link. On Windows use the linker's own default instead.
@@ -4097,7 +4120,7 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     /* Guest-PC breadcrumb for the sampling profiler: record the syscall
      * callsite (lr) in the runtime-side thread info. cia itself is the thread
      * entry OPD (load-bearing for the entry trampoline) -- do not touch it. */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    ppu_prof_stamp_ra(ctx, __builtin_return_address(0));   /* (mes) resolved when read */
     /* PS3_SCTRACE_TID: trace every lv2 syscall made by the loader/worker thread
      * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
      * it never registers handlers / loads assets. */

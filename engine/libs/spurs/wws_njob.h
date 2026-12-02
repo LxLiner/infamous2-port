@@ -88,6 +88,17 @@ int  wws_njob_try(wws_worker* w, const wws_job* j, int module, wws_result* out);
 /* The stats line (wws_runner.c calls it from its pool; it prints itself every 10 s). */
 void wws_njob_stats_tick(void);
 
+/* The culling jobs' output buffers (native_jobs/cull_core.h cull_publish): the least room left, in bytes, behind
+ * a batch since a reader last put 0xFFFFFFFF back: [0] the 512-byte batch headers (cursor 1), [1] the item lists
+ * (cursor 2); 0 = a batch or a list was refused (objects not drawn). A title's code that asks the walk for more
+ * objects reads it to stay inside them (inFAMOUS 2's Detail distance). */
+extern volatile uint32_t g_wws_cull_room[2];
+static inline void wws_cull_room_note(int which, uint32_t room)
+{
+    uint32_t cur = __atomic_load_n(&g_wws_cull_room[which], __ATOMIC_RELAXED);
+    while (room < cur && !__atomic_compare_exchange_n(&g_wws_cull_room[which], &cur, room, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+}
+
 /* wws_native.c: the local-store address of set `set`'s buffer after the last run on this worker (0 = none) */
 uint32_t wws_worker_buffer_ls(wws_worker* w, uint32_t set);
 

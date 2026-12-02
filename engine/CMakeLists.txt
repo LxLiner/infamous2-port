@@ -287,6 +287,52 @@ if(PS3RECOMP_RSX_VULKAN)
         "${PS3_IMGUI_DIR}/imgui_tables.cpp" "${PS3_IMGUI_DIR}/imgui_widgets.cpp"
         "${PS3_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp" "${PS3_IMGUI_DIR}/backends/imgui_impl_sdl2.cpp"
         PROPERTIES COMPILE_OPTIONS "-w")   # upstream code
+    # [up] NVIDIA DLSS (libs/video/vk_dlss.cpp, PS3RECOMP_UP_DLSS=1): only when NVIDIA's DLSS SDK
+    # is in PS3RECOMP_DLSS_SDK (default: deps/dlss beside Vulkan-Headers; include/ + lib/win or
+    # lib/linux). The SDK is under NVIDIA's RTX SDKs licence and is not part of this repository;
+    # without it vk_dlss.cpp builds as stubs.
+    target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_dlss.cpp")
+    if(NOT PS3RECOMP_DLSS_SDK AND PS3RECOMP_VULKAN_INCLUDE_DIR)
+        get_filename_component(PS3RECOMP_DLSS_SDK "${PS3RECOMP_VULKAN_INCLUDE_DIR}/../../dlss" ABSOLUTE)
+    endif()
+    if(WIN32)
+        set(_ps3_dlss_lib "${PS3RECOMP_DLSS_SDK}/lib/win/nvsdk_ngx_khr_s.lib")
+    else()
+        set(_ps3_dlss_lib "${PS3RECOMP_DLSS_SDK}/lib/linux/libnvsdk_ngx.a")
+    endif()
+    if(PS3RECOMP_DLSS_SDK AND EXISTS "${PS3RECOMP_DLSS_SDK}/include/nvsdk_ngx_vk.h" AND EXISTS "${_ps3_dlss_lib}")
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_dlss.cpp" APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_DLSS=1)
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_dlss.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES "${PS3RECOMP_DLSS_SDK}/include")
+        # where nvngx_dlss.dll sits in the SDK: NGX's second search path after the exe's folder (the build copies it there too)
+        if(WIN32)
+            set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_dlss.cpp" APPEND PROPERTY COMPILE_DEFINITIONS "PS3RECOMP_DLSS_DLL_DIR=\"${PS3RECOMP_DLSS_SDK}/lib/win\"")
+        else()
+            set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_dlss.cpp" APPEND PROPERTY COMPILE_DEFINITIONS "PS3RECOMP_DLSS_DLL_DIR=\"${PS3RECOMP_DLSS_SDK}/lib/linux\"")
+        endif()
+        target_link_libraries(ps3recomp_runtime PRIVATE "${_ps3_dlss_lib}")
+        if(NOT WIN32)
+            target_link_libraries(ps3recomp_runtime PRIVATE ${CMAKE_DL_LIBS})
+        endif()
+        message(STATUS "  DLSS:         NVIDIA DLSS SDK found (${PS3RECOMP_DLSS_SDK})")
+    else()
+        message(STATUS "  DLSS:         no NVIDIA DLSS SDK in '${PS3RECOMP_DLSS_SDK}': vk_dlss.cpp is stubs")
+    endif()
+    # [up] AMD FSR 3.1 / 4 through AMD's FSR API (libs/video/vk_ffxup.cpp, PS3RECOMP_UPSCALER=fsr3): only when the
+    # FidelityFX SDK's API headers are in PS3RECOMP_FFX_SDK (default: deps/fidelityfx-sdk-2.4.0 beside Vulkan-Headers).
+    # Nothing is linked: AMD's signed DLLs are loaded at run time (rebuild_win.py copies them beside the exe).
+    target_sources(ps3recomp_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_ffxup.cpp")
+    if(NOT PS3RECOMP_FFX_SDK AND PS3RECOMP_VULKAN_INCLUDE_DIR)
+        get_filename_component(PS3RECOMP_FFX_SDK "${PS3RECOMP_VULKAN_INCLUDE_DIR}/../../fidelityfx-sdk-2.4.0" ABSOLUTE)
+    endif()
+    if(WIN32 AND PS3RECOMP_FFX_SDK AND EXISTS "${PS3RECOMP_FFX_SDK}/Kits/FidelityFX/api/include/ffx_api.h"
+       AND EXISTS "${PS3RECOMP_FFX_SDK}/Kits/FidelityFX/upscalers/include/ffx_upscale.h")
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_ffxup.cpp" APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_FFXUP=1)
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/vk_ffxup.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES
+                     "${PS3RECOMP_FFX_SDK}/Kits/FidelityFX/api/include" "${PS3RECOMP_FFX_SDK}/Kits/FidelityFX/upscalers/include")
+        message(STATUS "  FSR 3.1:      AMD FidelityFX SDK found (${PS3RECOMP_FFX_SDK})")
+    else()
+        message(STATUS "  FSR 3.1:      no AMD FidelityFX SDK in '${PS3RECOMP_FFX_SDK}': vk_ffxup.cpp is stubs (FSR 2.2 instead)")
+    endif()
     message(STATUS "  Vulkan:       RSX backend enabled (rsx_vulkan_backend.c, headers in ${PS3RECOMP_VULKAN_INCLUDE_DIR})")
 endif()
 

@@ -21,6 +21,9 @@ BCUS98125/BCES01229 1.04, NPUA80638/NPEA00318 1.03). Gitignored: never commit or
   Powers" (stores 7 into every power word from the getter; his note on the Pincer Bolt mission) and "Can Use
   All Powers" (the karma checks; three of its four AoBs match our 0x0012D220, 0x001302AC, 0x0016D1CC) were the
   leads for Unlock all powers (section "Powers"); the cheat itself is written from the game's code.
+- **bungholio** -- the RPCS3 patch "All 6 Karmic Boosts Are Active At The Same Time" for BCUS98125 01.00
+  (`[ be32, 0x00125000, 0x38600001 ]`, sent in GitHub #85): re-made as the hook "All karmic boosts" (section
+  "Karmic boosts").
 - No NetCheat/CCAPI/Cheat Engine tables for inFAMOUS 2 were found (searched 2026-11-09).
 - **L_** -- RPCS3 patches for PPU-41a7d047 (= this EBOOT): "Black Lightning", "Static Thrusters - Flight
   (Requires Improved Static Thrusters)", "Static Thrusters - Fast" (and "Expand pack buffer", not used: the
@@ -816,3 +819,91 @@ cutscene shots; PS3_FOV_PROBE=1 + PS3RECOMP_FX_LOG=1; timeline work\dofov\fovsum
   (frame + splats); the HUD and the pause menu unchanged; 16:9 runs none of it (dofov4-r6 = the controller route on
   the final build: the same fps and pictures as dofov-r1). Shots: work\dofov\shots\wide_hurt.png,
   wide_hud_pause.png, wide_169_unchanged.png.
+
+## Detail distance (2026-11-18, inf2-cheats; GitHub #42 "push the LOD out much further")
+### Where the game's level-of-detail distances live (static, EBOOT v1.04, checked in the code)
+- The camera's update 0x00480750 (hook slot since [fov]) ends every frame in 0x0047D8EC(r3 camera C): the
+  level-of-detail factor C+0x2B0 = 1.0, x the field of view rule (only with byte [0x009DA7C0] set and word
+  [0x00A7F244] == 0: fov > 1.1 rad: 0.9 / fov; fov < 0.5: 0.9 / fov - 0.72), x every LOD_ADJUST node's +0x14 (list
+  [0x00B32F00]), x 0x000EFFB4([0x00A42C10]), x the quality table 0x009D7224 row [0x00A6E1F0 + 0x6D0] (row 0 = 1.0).
+- Readers: the scene walker's kick 0x002ED354 (job 210 header +0x54) and the crossfade job's 0x002ECF74 (209 header
+  +0x30): band[i] = {400, 750, 1500, 3500, 6000, 15000, FLT_MAX} (0x009DB384) x C+0x2B0, C = [view + 0x2F0]. All
+  five views of a frame (main, shadows) use the same camera's factor (run lod-smoke2: every view's bands moved
+  together). Also 0x0013810C (lights), 0x003417E4, the getter 0x0047D36C (4 callers): distances x the same factor.
+- No far cut-off in the main view: the far skyline is the far children of the same tree and the streamer's data.
+
+### What the port adds
+- PS3RECOMP_DETAIL_DISTANCE = low | normal | high | ultra (x0.7 / 1.0 / 1.5 / 2.5; a number = the multiplier, tests),
+  F2 > Graphics > "Detail distance", live, saved in settings.ini. After the body of the camera's update:
+  C+0x2B0 *= k. Normal with the field of view at 100% or less: the hook is not set (the game's own code only).
+- The field of view fix (PS3_LOD_FOV_FIX=0: off): with PS3_FOV > 100 a gameplay camera's factor is put back to the
+  rule's value at the game's own fov (130%: the game's 0.7692 becomes 1.0000, run lod-smoke2). Cutscene cameras:
+  the game's rule.
+- The governor (PS3_LOD_GOVERNOR=0: off; 0.05..0.95 = the ring mark, tests). The buffers behind the walk are the
+  PS3's, per frame, shared by all views: the RSX command ring (two halves of 5 MB, bases [0x00A6E210] /
+  [0x00A6E214], cursor [0x00A6E224]; past the end job 204 stacks every block on the last one = draws lost or
+  garbled), the walkers' item lists (409,600 B = 51,200 items; a list that does not fit is not written = objects
+  missing) and their batch headers (100 x 512 B; 204 reads at most 100). Above 1.0 the part over 1.0 shrinks when
+  the ring is over 75% full or the walkers have under 64 KB of list room or 10 headers, and grows back slowly
+  (engine: g_wws_cull_room, libs/spurs/wws_njob.h). The log says "[lod] Detail distance held back ..." / "back at".
+- The log: "[lod] Detail distance at start: ..." (first camera frame) and "... set: ..." at every change, always.
+  PS3_LOD_LOG=1: a [lod] line a second from the camera (setting, fix, governor, factor before and after, ring bytes
+  a frame, walker room) and one per view from the scene walker (items passed, boxes tested / culled, LOD switches
+  near / far, declines, dropped batches / lists, buffer use). PS3_FOV_AT takes "t:lod=ultra" and any setting by its
+  variable ("t:PS3_NATIVE_CULL=2", live for tests).
+
+### What the runs showed (native\recordings\lod-smoke1, lod-smoke2: a New Marais street at night, standing still)
+- Main view, a second: LOD switches decided "far" 23,836 at Normal, 4,266 at Ultra, 42,209 at Low (of ~100,000).
+- Buffers at that spot: ring 1.94 MB a frame at Normal, 2.0 MB at Ultra, 1.68 MB at Low (of 5.24 MB); list room
+  ~317 KB / ~312 KB / ~351 KB of 409.6 KB; headers ~28 of 100 used. No batch over 2 of 32, no decline of 210.
+  A closed street: little changes there. Open views (docks, roofs) are NOT measured: the governor is for them.
+- Verify mode at Ultra (PS3_NATIVE_CULL=2, 32 s): 210 0 of 233,650 jobs differ, 208 0 of 210,285, 209 0 of 36,918.
+- At a multiplier above 1 the game's own band 6 (FLT_MAX x factor) is +infinity: the native 209 declines those
+  jobs (reason FLOAT, ~250 of 1,400 a second at Ultra; the lifted job runs them, same result, ~15 us more each).
+  The same happens in the game whenever its own factor is above 1 (fov < 0.5, LOD_ADJUST).
+- The governor, forced with the ring mark at 30%: held Ultra back to x1.00 within 5 s, back at x2.50 7 s after
+  the mark returned to 75%.
+- Pictures (work\lod is not kept in git): lod-smoke2\shot_68s.png = Ultra, shot_118s.png = Low, the same framing.
+  No clean Normal picture (the timeline ran 17 s earlier than planned: the camera starts 5.6 s after the start).
+
+## Karmic boosts: All karmic boosts (2026-12-01, inf2-cheats; GitHub #85)
+
+Source: bungholio's RPCS3 patch for BCUS98125 01.00, `0x00125000 = 0x38600001` (li r3,1). No US 1.00 ELF here, but
+our EU disc ELF (eboot\EBOOT_disc.elf) has the same code at the same place: 0x00125000 = `extsw r3,r0`, the shared
+return of the function 0x00124F54; so the patch makes that function answer 1 on every path. In 1.04 the same
+function (byte for byte apart from the TOC offset and the calls) is **0x0012D5A8**, the return at 0x0012D654.
+
+- 0x0012D5A8(r3 G, r4 boost 0..5) -> 0/1: 0 when the game state [[0x009A337C]+0x58] (0x0009DB38) is 5 or 8 (not
+  looked up which states), else by Cole's karma rank 0x0012D4F0 (G+0x20 -> 0 Infamous .. 3 Neutral .. 6 Hero,
+  0x0012D0F4): boost 0 rank <= 2 (Thug), 2 rank <= 1 (Outlaw), 1 rank <= 0 (Infamous), 4 rank > 3 (Guardian),
+  3 rank > 4 (Champion), 5 rank > 5 (Hero); other r4 -> 0. A jump table, six cases = three evil and three hero tiers.
+- Callers (1.04): 0x0010A6C8 (boost 0), 0x004707E8 (1; after the energy update at Cole+0x1F68, then 0x00153710),
+  0x0015C844 (3), 0x0020A618 (4), the scripts' native 0x0004FA9C (r4 from the script: any). Nothing else reads the
+  rank this way; the karma ring and the karma pages read the karma value (0x0012D4F0 / 0x0012D4F8), not this.
+- The cheat: hook 0x0012D5A8, set only while on: after the game's answer, boosts 0..5 answer 1, except in the game
+  states 5 / 8 (the patch answers 1 there too; keeping the game's 0 there is the safer choice). Read-only.
+- Test knob: t:kbdump=1 (asked / forced per boost since the last dump, karma, the state); PS3_CHEATS_PROBE=1 sets
+  the hook with the cheat off too (counts only).
+
+## Unlock all powers survives saves (2026-12-01, inf2-cheats; GitHub #102)
+
+Report: the powers lock again after the game saves; left on, the next save resets the equipped powers and marks the
+powers "new" again. Cause (code): the story's recompute 0x00393E00 (story steps; and 0x00394818 from Cole's first
+update 0x00378994, i.e. every load) calls SetPowerState(G, p, (getter(p) & ~mask[p]) | storybits[p]) for all 96
+powers (0x00394488). For a power the story has not given yet that takes the 1 bit away: locked (with the cheat
+off, e.g. after a reload: it is never remembered). With the cheat on, its rescan gave it back a second later
+through SetPowerState: the 0x20 "new" mark (set when the 1 bit comes on), and the slot check 0x00130228 had
+swapped the equipped powers out when they went and filled the slots again when they came back. Saves happen at
+story steps, hence "after a save".
+
+Fix: every word the cheat makes owned carries a mark bit 0x00008000 (unused by the game: its code tests 1, 2, 4,
+8, 0x10, 0x20; the save keeps the words as they are). A hook on SetPowerState 0x001307C4 (always set; it only acts
+on marked words, or all while the cheat is on) keeps bits 1|2|4 and the mark in whatever a caller asks; a request
+that then changes nothing is not run at all (no "new" mark, no slot check, no event 78); the 0x20 mark and the
+missions' 8 / 0x10 bits follow the caller (the Powers menu still clears "new"; while on, 0x10 is cleared as the
+rescan does). Words the game had already made owned get the mark written directly (no game call). Off still
+takes nothing away, and now the powers stay through later story steps and loads.
+- Test knob: t:pwstrip=1 asks SetPowerState to take the 1 bit from every marked word (the story's call) and logs
+  owned before/after, new "new" marks and changed slots.
+- Not covered: saves made with the old cheat (no mark) lose the powers at the next load as before; switching the
+  cheat on once more marks them.

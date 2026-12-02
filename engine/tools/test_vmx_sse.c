@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
               if (r1 != r2) { fails++; printf("FAIL vcmpgtfp fast cr6 %u %u\n", r1, r2); } }
             /* how often the plain path decides (vmaddfp, as a sample) */
             { const __m128i x = vmxs_ld(a), y = vmxs_ld(b), cc = vmxs_ld(c);
-              const __m128i z = vmxs_f2i(_mm_fmadd_ps(vmxs_i2f(x), vmxs_i2f(cc), vmxs_i2f(y))), z1 = vmxs_dm1(z);
+              const __m128i z = vmxs_f2i(vmxs_fmadd(vmxs_i2f(x), vmxs_i2f(cc), vmxs_i2f(y))), z1 = vmxs_dm1(z);
               const __m128i m = _mm_min_epu32(_mm_min_epu32(vmxs_dm1(x), vmxs_dm1(y)), _mm_min_epu32(vmxs_dm1(cc), z1));
               total++; taken += !vmxs_special(m, z1); }
         }
@@ -264,7 +264,7 @@ int main(int argc, char** argv) {
             { uint32_t r1 = vmx_vcmpgtfp(w, a, b, vscr), r2 = vmx_vcmpgtfp_k(g, a, b, &vscr, k & 3); check("vcmpgtfp k", w, g, a, b, 0, vscr | k << 4);
               if (r1 != r2) { fails++; printf("FAIL vcmpgtfp k cr6 %u %u\n", r1, r2); } }
             { const __m128i x = vmxs_ld(a), y = vmxs_ld(b), cc = vmxs_ld(c);   /* how often the plain path decides (vmaddfp) */
-              plain += !vmxs_special_k(vmxs_f2i(_mm_fmadd_ps(vmxs_i2f(x), vmxs_i2f(cc), vmxs_i2f(y))), x, y, cc, k); }
+              plain += !vmxs_special_k(vmxs_f2i(vmxs_fmadd(vmxs_i2f(x), vmxs_i2f(cc), vmxs_i2f(y))), x, y, cc, k); }
         }
         printf("masked forms: %ld cases, plain path on %.0f%%\n", n, 100.0 * plain / (n ? n : 1));
 #ifdef PPU_VMX_CLEAN_VERIFY

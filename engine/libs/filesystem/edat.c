@@ -24,6 +24,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+/* (cpu-compat) 64-bit seeks: Windows' long is 32-bit, a (long) offset past 2 GB wraps */
+#ifdef _WIN32
+#  define EDAT_FSEEK64(f, off) _fseeki64((f), (long long)(off), SEEK_SET)
+#else
+#  define EDAT_FSEEK64(f, off) fseeko((f), (off_t)(off), SEEK_SET)
+#endif
 
 /* ---------------------------------------------------------------------------
  * AES-128
@@ -592,7 +598,7 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
                                        : data_base + (uint64_t)b * block_size;
 
         uint8_t meta[0x20];
-        if (fseek(in, (long)meta_off, SEEK_SET) != 0 ||
+        if (EDAT_FSEEK64(in, meta_off) != 0 ||
             fread(meta, 1, meta_size, in) != meta_size) { rc = -9; break; }
 
         /* With FLAG_0x20 the stored hash is the xor of the two halves. */
@@ -607,7 +613,7 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
             len = file_size % block_size;
         uint64_t padded = (len + 15) & ~(uint64_t)15;
 
-        if (fseek(in, (long)data_off, SEEK_SET) != 0 ||
+        if (EDAT_FSEEK64(in, data_off) != 0 ||
             fread(enc, 1, (size_t)padded, in) != padded) { rc = -10; break; }
 
         /* Block key. Version 0/1 seeds from zero and uses a zero CBC IV;

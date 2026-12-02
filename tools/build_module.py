@@ -29,6 +29,12 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IS_WIN = os.name == "nt"
 MODULE_FILE = {"windows": "Infamous2Game.dll", "linux": "libInfamous2Game.so"}
+# (cpu-compat, 2026-11-30) --isa v2: the module for processors without AVX2/FMA3 (x86-64-v2: SSE4.2, POPCNT),
+# a second file beside the default one; the engine picks by cpuid (engine/include/ps3emu/ps3_cpu.h).
+MODULE_FILE_V2 = {"windows": "Infamous2Game_v2.dll", "linux": "libInfamous2Game_v2.so"}
+# The native SPU rewrites written with AVX2/FMA3 intrinsics and no fallback (an #error or 256-bit code
+# throughout): left out of the v2 module, where their hooks run the lifted job (same results, slower).
+V3_ONLY_NATIVES = {"edge223_native", "job216_lift_native", "job218_native", "native_218"}
 
 
 def die(msg):
@@ -74,7 +80,7 @@ def find_llvm(host, llvm):
 
 
 # ---- the translation units ------------------------------------------------------------------
-def sources(port, tk, host):
+def sources(port, tk, host, isa="v3"):
     """[(group, path)]: ppu = lifted EBOOT + firmware PPU code (C++), spu = lifted SPU images,
     firmware SPU code, the rewrites, the registrations, spu_dispatch_mt.c (C), mod = the module's
     own side of the interface (C)."""
@@ -85,6 +91,9 @@ def sources(port, tk, host):
         out.append(("ppu", f))
     spu = os.path.join(port, "spu")
     for f in sorted(glob.glob(os.path.join(spu, "*", "spu_recomp.c"))):
+        d = os.path.basename(os.path.dirname(f))
+        if isa == "v2" and d.startswith("zz_native_") and d[len("zz_native_"):] in V3_ONLY_NATIVES:
+            continue
         out.append(("spu", f))
     for g in ("spu_workloads.c", "spu_jobs.c", "jobmods_register.c", "datamods_register.c",
               "relocmods_register.c", "taskset_policy_bytes.c"):
@@ -373,6 +382,10 @@ def main():
     ap.add_argument("--compile-only", action="store_true")
     ap.add_argument("--no-direct", action="store_true", help="every engine call through the import stubs (A/B)")
     ap.add_argument("--data-import", action="store_true", help="measurement build: the module reaches the engine's variables through pointers")
+    ap.add_argument("--isa", default=os.environ.get("PORT_MODULE_ISA") or "auto", choices=("auto", "v3", "v2"),
+                    help="v3 = AVX2/FMA3 (%s, the default), v2 = no AVX (%s, for older processors); auto = what "
+                         "this PC's processor runs (the engine beside --dll-dir answers; v3 when it cannot)"
+                         % (MODULE_FILE["windows"], MODULE_FILE_V2["windows"]))
     ap.add_argument("--only", help="compile only the units whose path holds one of these (comma list); implies --compile-only")
     a = ap.parse_args()
     a.port, a.engine = os.path.abspath(a.port), os.path.abspath(a.engine)
@@ -383,6 +396,15 @@ def main():
     else:
         a.lift_opt = os.environ.get("PORT_LIFT_OPT", "-O2;-march=x86-64-v3;-fno-stack-protector")
         a.spu_arch = os.environ.get("PORT_SPU_ARCH", "-march=x86-64-v3;-fno-stack-protector;-DSPU_LS_FASTPATH=1;-DSPU_FLOAT_RZ_ONLY=1")
+    if a.isa == "auto":
+        a.isa = host_isa(a.host, a.dll_dir or out)
+    if a.isa == "v2":
+        # the same flags, the ISA swapped; a PORT_LIFT_OPT / PORT_SPU_ARCH override gets the same swap
+        sw = (lambda f: f.replace("/arch:AVX2", "/clang:-march=x86-64-v2")) if a.host == "windows" else              (lambda f: f.replace("-march=x86-64-v3", "-march=x86-64-v2"))
+        a.lift_opt, a.spu_arch = sw(a.lift_opt), sw(a.spu_arch)
+        if "x86-64-v2" not in a.lift_opt or "x86-64-v2" not in a.spu_arch:
+            die("--isa v2: PORT_LIFT_OPT / PORT_SPU_ARCH name no ISA to swap (%s | %s)" % (a.lift_opt, a.spu_arch))
+        out = out + "-v2"   # its own objects: a v3 and a v2 build never rebuild each other
     a.kit = kit_version(a.engine)
     a.xdata = xdata_header(a.engine, out) if a.data_import else None
     cc, ld, bindir = find_llvm(a.host, a.llvm)
@@ -398,7 +420,7 @@ def main():
             os.environ.pop(k, None)
     if env_msvc:
         os.environ.clear(); os.environ.update(env_msvc)
-    tus = sources(a.port, a.engine, a.host)
+    tus = sources(a.port, a.engine, a.host, a.isa)
     if a.only:
         keys = [k for k in a.only.split(",") if k]
         tus = [t for t in tus if any(k in t[1].replace("\\", "/") for k in keys)]
@@ -415,7 +437,7 @@ def main():
     todo.sort(key=lambda w: -os.path.getsize(w[1]))     # the big lifted chunks first
     print(f"[module] {len(work)} translation units, {len(todo)} to compile, {a.jobs} at once "
           f"({os.path.basename(cc)}, {a.host}{', MSVC headers' if a.msvc_env else (', shim headers' if a.host == 'windows' else '')}"
-          f"{', PGO ' + a.pgo.split(':')[0] if a.pgo else ''}; kit {a.kit})", flush=True)
+          f"{', PGO ' + a.pgo.split(':')[0] if a.pgo else ''}; kit {a.kit}; x86-64-{a.isa})", flush=True)
     t0 = time.time()
     failed = []
     os.makedirs(out, exist_ok=True)
@@ -445,7 +467,7 @@ def main():
         return
     # ---- link ----
     objs = [w[2] for w in work]
-    dst = os.path.join(os.path.abspath(a.dll_dir or out), MODULE_FILE[a.host])
+    dst = os.path.join(os.path.abspath(a.dll_dir or out), (MODULE_FILE_V2 if a.isa == "v2" else MODULE_FILE)[a.host])
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     rsp = os.path.join(out, "link.rsp")
     t1 = time.time()
@@ -465,8 +487,10 @@ def main():
                 "--icf=all", "-soname", MODULE_FILE["linux"]]
         if a.pgo == "gen":
             args += pgo_runtime_linux(bindir)
+        # GNU response-file quoting (GitHub #92): a path with a space (a port folder named "inFAMOUS 2 port") split
+        # into two arguments unquoted; inside double quotes only \ and " need escaping
         with open(rsp, "w", encoding="utf-8") as f:
-            f.write("\n".join(args + objs))
+            f.write("\n".join('"%s"' % x.replace("\\", "\\\\").replace('"', '\\"') for x in args + objs))
         cmd = [ld] + (["-flavor", "gnu"] if os.path.basename(ld).lower().startswith("lld") and not os.path.basename(ld).lower().startswith("ld.lld") else []) + ["@" + rsp]
     p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     tl = time.time() - t1
@@ -478,10 +502,52 @@ def main():
     mb = os.path.getsize(dst) / 1048576
     print(f"[module] linked {dst} ({mb:.1f} MB) in {tl:.1f}s; total {time.time() - t0:.1f}s", flush=True)
     with open(os.path.join(out, "module.json"), "w", encoding="utf-8") as f:
-        json.dump({"file": dst, "kit": a.kit, "host": a.host, "pgo": a.pgo, "msvc_env": a.msvc_env,
+        json.dump({"file": dst, "kit": a.kit, "host": a.host, "isa": a.isa, "pgo": a.pgo, "msvc_env": a.msvc_env,
                    "compiler": cc, "units": len(work), "compiled": len(todo), "compile_s": round(tc, 1),
                    "link_s": round(tl, 1), "MB": round(mb, 2), "built": time.strftime("%Y-%m-%d %H:%M:%S")},
                   f, indent=1)
+
+
+def host_isa(host, engine_dir):
+    """--isa auto: v2 when this PC's processor has no AVX2/FMA3, else v3. The engine exe beside the module
+    answers (PS3_CPU_QUERY=1: the same cpuid check it starts with, engine/runtime/module/ps3_cpu_check.c);
+    without one that answers (an engine from before the check, none built yet), v3, as before."""
+    exe = os.path.join(engine_dir, "Infamous2Recomp.exe" if host == "windows" else "Infamous2Recomp")
+    if (host == "windows") != IS_WIN or not os.path.isfile(exe):
+        return "v3"
+    try:
+        r = subprocess.run([exe], env=dict(os.environ, PS3_CPU_QUERY="1", PS3_NO_MSGBOX="1"),
+                           capture_output=True, text=True, errors="replace", timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return cpu_isa_direct()
+    lines = (r.stdout or "").splitlines()
+    if r.returncode == 0 and lines and lines[0].strip() in ("x86-64-v1", "x86-64-v2", "x86-64-v3"):
+        isa = "v3" if lines[0].strip() == "x86-64-v3" else "v2"
+        if isa == "v2":
+            print("[module] this processor (%s) has no %s: building the x86-64-v2 module"
+                  % (lines[1].strip() if len(lines) > 1 else "?", lines[2].strip() if len(lines) > 2 else "AVX2"), flush=True)
+        return isa
+    return cpu_isa_direct()
+
+
+def cpu_isa_direct():
+    """The processor asked directly when the engine can't answer (no engine yet, an antivirus holding the new exe, a
+    missing library beside it): v2 without AVX2, else v3. A wrong v3 here would make the engine ask for Setup again."""
+    try:
+        if IS_WIN:
+            import ctypes
+            f = ctypes.windll.kernel32.IsProcessorFeaturePresent
+            return "v3" if f(40) else ("v2" if f(38) else "v3")   # 40 AVX2, 38 SSE4.2; neither reported: assume v3 as before
+        flags = ""
+        with open("/proc/cpuinfo") as fh:
+            for ln in fh:
+                if ln.startswith("flags"):
+                    flags = ln.split(":", 1)[1].split(); break
+        if flags:
+            return "v3" if all(x in flags for x in ("avx2", "fma", "bmi2")) else "v2"
+    except Exception:
+        pass
+    return "v3"
 
 
 def kernel32_implib(ld, flavor, out):

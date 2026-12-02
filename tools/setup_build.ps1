@@ -1,6 +1,6 @@
 # The work behind Setup.exe and Setup.cmd (also usable on its own). v0.6.0, the slim Setup:
 #   1. check this PC and the game                                    (tools\setup_common.ps1)
-#   2. the port's tools: the prebuilt engine, clang + lld, an embeddable Python (and pycryptodome), about 48 MB from
+#   2. the port's tools: the prebuilt engine, clang + lld, an embeddable Python (and pycryptodome), about 110 MB from
 #      the GitHub release in tools\slim_assets.json, SHA-256 checked, into tools-cache\slim\ (tools\slim_tools.ps1).
 #      The 2 GB build tools of v0.5.x (MSVC, the Windows SDK, CMake, Ninja, full LLVM) are deleted when found.
 #   3. your game INTO the port's folder (game\disc: a copy of the game folder, the disc image extracted, the PSN
@@ -195,7 +195,7 @@ if ((Test-Path -LiteralPath $cfgPath) -and -not (Test-Path -LiteralPath (Join-Pa
 }
 if ($Rpcs3) { $env:PORT_RPCS3 = $Rpcs3 }   # for this build only (tools\rebuild_win.py, tools\decrypt.ps1)
 
-Step 2 "the port's tools: the prebuilt engine, clang + lld and Python (about 48 MB, nothing is installed)"
+Step 2 "the port's tools: the prebuilt engine, clang + lld and Python (about 110 MB, nothing is installed)"
 Remove-OldBuildTools
 Install-SlimTools
 $slim = Get-SlimPaths
@@ -437,6 +437,8 @@ foreach ($k in "PORT_TK", "PORT_DIR", "PORT_BUILD", "PORT_ENGINE_BUILD", "PORT_E
 $playerSteps = "inputs,port,firmware,ppu,spu,jobs,compile"
 $exe = Join-Path $root "work\port\build\Infamous2Recomp.exe"
 $dll = Join-Path $root "work\port\build\Infamous2Game.dll"
+# the game module in a folder: the default (x86-64-v3) one or, on a processor without AVX2, the v2 one (tools\build_module.py --isa)
+function Test-Module([string]$Dir) { (Test-Path -LiteralPath (Join-Path $Dir "Infamous2Game.dll")) -or (Test-Path -LiteralPath (Join-Path $Dir "Infamous2Game_v2.dll")) }
 $buildFailed = "the build failed: see work\logs\ (python -I tools\build_errors.py work\logs\module.log)"
 $rebuild = Join-Path $PSScriptRoot "rebuild_win.py"
 if (-not $Pgo) {
@@ -491,7 +493,7 @@ if (-not $Pgo) {
     if ($kept) {
         "  compile log: work\logs\module.log"
         Invoke-Rebuild @("--only", "compile") ("use:" + $kept.FullName) ""
-        if ($script:rbRc -eq 0 -and (Test-Path -LiteralPath $dll)) {
+        if ($script:rbRc -eq 0 -and (Test-Module (Split-Path $dll))) {
             $fallback = $true
             $stale = @($script:rbOut | Where-Object { $_ -match 'PGO WARNING|-- retrain when these are hot' })
             if (-not $stale.Count -and $test -ne "stale") { $used = "the training of $($kept.LastWriteTime.ToString('yyyy-MM-dd')) still fits this version" }
@@ -499,10 +501,10 @@ if (-not $Pgo) {
         } else { "  compiling with the last training failed: training again" }
     }
     if (-not $used -and -not $why) {
-        Remove-Item -LiteralPath (Join-Path $train "Infamous2Game.dll") -ErrorAction SilentlyContinue   # never train an older one
+        foreach ($m in "Infamous2Game.dll", "Infamous2Game_v2.dll") { Remove-Item -LiteralPath (Join-Path $train $m) -ErrorAction SilentlyContinue }   # never train an older one
         "  compile log: work\logs\module-build-train.log"
         Invoke-Rebuild @("--only", "compile") "gen" $train
-        if ($script:rbRc -or -not (Test-Path -LiteralPath (Join-Path $train "Infamous2Game.dll")) -or -not (Test-Path -LiteralPath $trainExe) -or $test -eq "fail:trainbuild") {
+        if ($script:rbRc -or -not (Test-Module $train) -or -not (Test-Path -LiteralPath $trainExe) -or $test -eq "fail:trainbuild") {
             $why = "the training build did not compile (work\logs\module-build-train.log)"
         }
     }
@@ -554,7 +556,7 @@ if (-not $Pgo) {
     } else { "  pgo: not used: $why" }
 }
 if (-not (Test-Path -LiteralPath $exe)) { throw "no $exe after the build" }
-if (-not (Test-Path -LiteralPath $dll)) { throw "no $dll after the build" }
+if (-not (Test-Module (Split-Path $dll))) { throw "no game module (work\port\build\Infamous2Game*.dll) after the build" }
 
 Step ($nSteps - 1) "desktop shortcut"
 if (-not $NoShortcut) {

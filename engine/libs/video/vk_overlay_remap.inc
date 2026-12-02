@@ -30,7 +30,8 @@ void cellPad_host_input_map_path(char* out, size_t n);
 }
 
 enum { RM_IDLE, RM_CAPTURE, RM_CONFLICT, RM_RESET };
-enum { RM_SLOT_KEY0, RM_SLOT_KEY1, RM_SLOT_MOUSE, RM_SLOT_PAD };
+enum { RM_SLOT_KEY0, RM_SLOT_KEY1, RM_SLOT_MOUSE, RM_SLOT_PAD, RM_SLOT_PAD1 };   /* PAD1: GitHub #129 */
+#define RM_IS_PAD(slot) ((slot) >= RM_SLOT_PAD)
 
 static struct {
     int      state;
@@ -52,6 +53,8 @@ static struct {
     uint32_t owners;
     bool     modal_cancel;       /* Esc / Circle on the Swap or Reset dialog */
     int      order[PIM_N_CONTROLS][2];   /* what the key cells showed: a key stays in its cell */
+    int      pad_order[PIM_N_CONTROLS][2];   /* (#129) the same for the two controller cells (bit numbers) */
+    int      pad_cap[2];                 /* the controller cells of the control being changed */
     bool     order_init;
     char     status[400];
     bool     status_bad;
@@ -59,7 +62,7 @@ static struct {
 
 static void remap_order_reset(void)
 {
-    for (int c = 0; c < PIM_N_CONTROLS; c++) s_rm.order[c][0] = s_rm.order[c][1] = -1;
+    for (int c = 0; c < PIM_N_CONTROLS; c++) s_rm.order[c][0] = s_rm.order[c][1] = s_rm.pad_order[c][0] = s_rm.pad_order[c][1] = -1;
     s_rm.order_init = true;
 }
 
@@ -99,7 +102,7 @@ static bool remap_event(const SDL_Event* e)
         const int r = prm_capture_key((int)e->key.keysym.scancode, (e->key.keysym.mod & KMOD_ALT) != 0, &in, &why);
         if (r == PRM_CAP_CANCEL) s_rm.cancel = true;
         else if (r != PRM_CAP_INPUT) s_rm.why = why;
-        else if (s_rm.slot == RM_SLOT_PAD) s_rm.why = "This cell takes a controller button (Esc cancels).";
+        else if (RM_IS_PAD(s_rm.slot)) s_rm.why = "This cell takes a controller button (Esc cancels).";
         else { s_rm.got = in; s_rm.have = true; s_rm.swallow_scancode = (int)e->key.keysym.scancode; }
         return true; }
     case SDL_KEYUP:
@@ -112,7 +115,7 @@ static bool remap_event(const SDL_Event* e)
             if (x >= s_rm.btn_min[i].x && x < s_rm.btn_max[i].x && y >= s_rm.btn_min[i].y && y < s_rm.btn_max[i].y)
                 return false;                    /* Clear / Cancel */
         if (s_rm.have || s_rm.cancel) return true;
-        if (s_rm.slot == RM_SLOT_PAD) { s_rm.why = "This cell takes a controller button (Esc or Cancel to stop)."; return true; }
+        if (RM_IS_PAD(s_rm.slot)) { s_rm.why = "This cell takes a controller button (Esc or Cancel to stop)."; return true; }
         const uint32_t bit = prm_mouse_from_sdl(e->button.button);
         if (bit) { s_rm.got.kind = PRM_MOUSE; s_rm.got.code = bit; s_rm.have = true; }
         else s_rm.why = "The game cannot read this mouse button.";
@@ -120,7 +123,7 @@ static bool remap_event(const SDL_Event* e)
     case SDL_MOUSEBUTTONUP:
         return false;                            /* finishes a Clear / Cancel click; harmless otherwise */
     case SDL_MOUSEWHEEL: {
-        if (s_rm.have || s_rm.cancel || s_rm.slot == RM_SLOT_PAD) return true;
+        if (s_rm.have || s_rm.cancel || RM_IS_PAD(s_rm.slot)) return true;
         int wy = e->wheel.y;
         if (e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) wy = -wy;   /* cellPad reads the wheel unflipped */
         const uint32_t bit = prm_mouse_from_wheel(wy);
@@ -146,7 +149,7 @@ static bool remap_pad_hold(uint16_t b)
     /* (a Circle that cancels is still down next frame: the menu would take it as its own
      * Circle and close -> held out until every button is up) */
     if (s_rm.state == RM_CAPTURE) {
-        if (s_rm.slot != RM_SLOT_PAD && (pressed & PAD_CIRCLE)) { s_rm.cancel = true; s_rm.pad_release = true; }
+        if (!RM_IS_PAD(s_rm.slot) && (pressed & PAD_CIRCLE)) { s_rm.cancel = true; s_rm.pad_release = true; }
         return true;
     }
     if (pressed & PAD_CIRCLE) { s_rm.modal_cancel = true; s_rm.pad_release = true; return true; }
@@ -237,7 +240,16 @@ static void remap_begin(int ctl, int slot, double now)
 /* Put `in` on control ctl now (no conflict, or Swap was chosen). */
 static void remap_apply(PadInputMap& m, int ctl, PrmInput in, int kslot, int old_key)
 {
-    const uint32_t owners = prm_assign(&m, ctl, in, in.kind == PRM_KEY ? old_key : -1);
+    /* (#129) a controller cell (kslot 10 / 11 = the first / second): only that cell's input changes */
+    const int pslot = in.kind == PRM_PAD && kslot >= 10 ? kslot - 10 : -1;
+    const uint32_t owners = pslot >= 0 ? prm_assign_pad_slot(&m, ctl, (int)in.code, old_key)
+                                       : prm_assign(&m, ctl, in, in.kind == PRM_KEY ? old_key : -1);
+    if (pslot >= 0) {
+        s_rm.pad_order[ctl][pslot] = (int)in.code;
+        const int f = prm_first(owners);         /* the swapped-in input takes the cell the taken one had */
+        if (f >= 0 && old_key >= 0)
+            for (int j = 0; j < 2; j++) if (s_rm.pad_order[f][j] == (int)in.code) s_rm.pad_order[f][j] = old_key;
+    }
     char a[24], b[24], who[200], what[300];
     const char* nm = prm_input_name(in, a, sizeof a);
     if (in.kind == PRM_KEY && kslot >= 0 && kslot < 2) {
@@ -251,8 +263,9 @@ static void remap_apply(PadInputMap& m, int ctl, PrmInput in, int kslot, int old
     else {
         remap_names(owners, who, sizeof who);
         snprintf(what, sizeof what, "%s: %s (taken from %s%s%s)", prm_row_of(ctl)->name, nm, who,
-                 in.kind == PRM_KEY && old_key >= 0 ? ", which gets " : "",
-                 in.kind == PRM_KEY && old_key >= 0 ? prm_key_name((uint32_t)old_key, b, sizeof b) : "");
+                 (in.kind == PRM_KEY || pslot >= 0) && old_key >= 0 ? ", which gets " : "",
+                 in.kind == PRM_KEY && old_key >= 0 ? prm_key_name((uint32_t)old_key, b, sizeof b)
+                 : pslot >= 0 && old_key >= 0 ? prm_pad_name((uint32_t)old_key) : "");
     }
     remap_commit(m, what);
 }
@@ -272,7 +285,8 @@ static void remap_capture_popup(PadInputMap& m, const int slots[2], double now)
     if (!ImGui::BeginPopupModal("Change a binding###rmcap", NULL, kRemapModal)) return;
     if (s_rm.state != RM_CAPTURE) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return; }
     const PrmRow* r = prm_row_of(s_rm.ctl);
-    const bool pad = s_rm.slot == RM_SLOT_PAD;
+    const bool pad = RM_IS_PAD(s_rm.slot);
+    const int pslot = pad ? s_rm.slot - RM_SLOT_PAD : -1;   /* (#129) which controller cell */
     ImGui::Text("%s  -  %s", r->name, r->does);
     ImGui::Spacing();
     ImGui::TextUnformatted(pad ? "Press a button on the controller." : "Press a key or a mouse button (or turn the wheel).");
@@ -312,9 +326,17 @@ static void remap_capture_popup(PadInputMap& m, const int slots[2], double now)
                 s_rm.order[ctl][kslot] = -1;
                 remap_commit(m, what);
             }
-        } else if (pad ? m.pad[ctl] != 0 : m.mouse[ctl] != 0) {
-            prm_clear(&m, ctl, pad ? PRM_PAD : PRM_MOUSE, -1);
-            snprintf(what, sizeof what, "%s: no %s input", r->name, pad ? "controller" : "mouse");
+        } else if (pad) {   /* (#129) that cell's input only */
+            const int pb = s_rm.pad_cap[pslot];
+            if (pb >= 0) {
+                snprintf(what, sizeof what, "%s: %s cleared", r->name, prm_pad_name((uint32_t)pb));
+                prm_clear(&m, ctl, PRM_PAD, pb);
+                s_rm.pad_order[ctl][pslot] = -1;
+                remap_commit(m, what);
+            }
+        } else if (m.mouse[ctl] != 0) {
+            prm_clear(&m, ctl, PRM_MOUSE, -1);
+            snprintf(what, sizeof what, "%s: no mouse input", r->name);
             remap_commit(m, what);
         }
         done = true;
@@ -328,13 +350,18 @@ static void remap_capture_popup(PadInputMap& m, const int slots[2], double now)
         s_rm.have = false;
         if (in.kind == PRM_PAD) s_rm.pad_release = true;   /* that button is still down: not the menu's */
         /* a key from the mouse cell: the first empty key cell, else the first */
-        const int ks = in.kind != PRM_KEY ? -1 : kslot >= 0 ? kslot : slots[0] < 0 ? 0 : slots[1] < 0 ? 1 : 0;
-        const int old_key = ks >= 0 ? slots[ks] : -1;
+        int ks = in.kind != PRM_KEY ? -1 : kslot >= 0 ? kslot : slots[0] < 0 ? 0 : slots[1] < 0 ? 1 : 0;
+        int old_key = ks >= 0 ? slots[ks] : -1;
+        if (in.kind == PRM_PAD && pslot >= 0) { ks = 10 + pslot; old_key = s_rm.pad_cap[pslot]; }   /* (#129) */
         if (prm_has(&m, ctl, in)) {
             /* already this control's: nothing to do (the other key cell: say so) */
             if (in.kind == PRM_KEY && old_key >= 0 && (int)prm_key_canon(in.code) != old_key) {
                 char a[24], msg[120];
                 snprintf(msg, sizeof msg, "%s is already on %s", prm_key_name(in.code, a, sizeof a), r->name);
+                vk_overlay_notice(msg);
+            } else if (in.kind == PRM_PAD && pslot >= 0 && old_key != (int)in.code) {   /* (#129) the other cell has it */
+                char msg[120];
+                snprintf(msg, sizeof msg, "%s is already on %s", prm_pad_name(in.code), r->name);
                 vk_overlay_notice(msg);
             }
             done = true;
@@ -374,6 +401,9 @@ static void remap_swap_popup(PadInputMap& m)
     const int first = prm_first(s_rm.owners);
     char gives[60] = "";
     if (in.kind == PRM_KEY && s_rm.pend_old >= 0) snprintf(gives, sizeof gives, "%s", prm_key_name((uint32_t)s_rm.pend_old, b, sizeof b));
+    else if (in.kind == PRM_PAD && s_rm.pend_kslot >= 10) {   /* (#129) a controller cell: the input it showed */
+        if (s_rm.pend_old >= 0) snprintf(gives, sizeof gives, "%s", prm_pad_name((uint32_t)s_rm.pend_old));
+    }
     else if (in.kind == PRM_MOUSE && (m.mouse[ctl] & ~in.code)) remap_bits_label(m.mouse[ctl] & ~in.code, PRM_MOUSE, gives, sizeof gives);
     else if (in.kind == PRM_PAD && (m.pad[ctl] & ~(1u << in.code))) remap_bits_label(m.pad[ctl] & ~(1u << in.code), PRM_PAD, gives, sizeof gives);
     const PrmRow* fr = prm_row_of(first);

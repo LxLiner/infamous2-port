@@ -72,6 +72,30 @@ enum ps3_ft_kind {
     PS3_FT_SPU_JOB     = 18, /* one WWS job-module call (needs PS3_JOBSTAT=1): who = SPU id,
                               * a = job overlay id (jobstat's ovl), b = entry LS pc; spans
                               * shorter than PS3_FTRACE_MIN_US are dropped */
+    PS3_FT_MAIN_WAIT   = 26, /* (mainperf) a main-thread wait the job runner times (PS3_NATIVE_JOBS_WAITSTAT=1):
+                              * who = guest thread id, b = the caller's lr, a = (the waited manager's job module << 8) | 0 token 0x38B43C, 1 array 0x38AA14, 2 arena, 3 drain
+                              * 0x29A8EC, 4 job-1 0x350CE0, 5 RSX ref 0x13ACE8, 6 stream 0x1E485C, 7 job-2 0x351644 */
+    PS3_FT_KICKWAIT    = 27, /* (mainperf) the FIFO walker waits for the title's next commands (cellGcm_fifo_kick_wait) */
+    PS3_FT_EXEC_IDLE   = 28, /* (mainperf) the RSX split's draw engine (rsx_exec) has no records: spin + sleep */
+    PS3_FT_POOL_IDLE   = 29, /* (mainperf) a native job pool thread finds no ticket: spin + sleep; who = pool index */
+    PS3_FT_FLUSH       = 23, /* (mainperf) instant: a job-ring flush (0x38AC78) reaches the runner: who = guest thread,
+                              * a = manager module, b = the caller's lr */
+    PS3_FT_CELL_DEC    = 22, /* (mainperf) instant: a finished job counts a dependency cell down: who = pool index (100 = a
+                              * waiter), a = job module | manager module << 8 | the count before << 16, b = the cell */
+    PS3_FT_WAIT_BLOCK  = 31, /* (mainperf) instant at a token wait's start: the waited manager's barrier state
+                              * (wws_runner.c ws_block_note) */
+    PS3_FT_POOL_JOB    = 30, /* (mainperf) one job run by the native runner: who = pool index (100 = a waiter running
+                              * it itself), a = job module | manager module << 8, b = microseconds it sat queued */
+    PS3_FT_TQ_IDLE     = 32, /* (jw) the Vulkan recording worker has no records: spin + sleep (vk_threaded_rec.h) */
+    PS3_FT_TQ_WAIT     = 33, /* (jw) a thread waits for the recording worker: a = 0 vk_tq_sync (a drain), 1 vk_tq_present_wait,
+                              * 2 tq_alloc (the ring is full); who = 0 */
+    PS3_FT_SP_WAIT     = 34, /* (jw) a thread waits for the RSX split's draw engine to consume its ring (rsx_split.c
+                              * sp_wait_r): who = 0, b = the records still to consume when it began (bytes, capped) */
+    PS3_FT_RT_WAIT     = 35, /* (small spoons 5) main waits in inf2_rthread.c: a = 1 the RSX reference (frame lag), 2 the
+                              * job-ring reset, 3 the phase lists' partial fence, 4 a full fence; b = the ref target (1) */
+    PS3_FT_RT_ITEM     = 36, /* (small spoons 5) pc-rthread runs one queued render-side call: a = its guest address */
+    PS3_FT_REF_PUB     = 37, /* (small spoons 5) instant: a fence value reaches the guest's ref word, a = the value */
+    PS3_FT_MAIN_LOOP   = 38, /* (small spoons 5) instant: main reaches the effect flip 0x2BBDE0 (frame mark) */
     PS3_FT_SPU_WAKE    = 19, /* an SPU channel wait that slept: t0 = first producer wake
                               * (spu_ch_wake), t1 = the thread runs again; who = SPU id,
                               * a = channel | 10 ms timeouts << 8, b = 1 woken by a producer,
@@ -93,7 +117,7 @@ typedef struct {
     int dumped;
     uint32_t n, cap, dropped;
     uint64_t base, start, end, min, merge;
-    uint32_t kinds;      /* bit k: keep spans of kind k (PS3_FTRACE_KINDS) */
+    uint64_t kinds;      /* bit k: keep spans of kind k (PS3_FTRACE_KINDS; (jw) 64 kinds) */
     ps3_ft_rec* buf;
     char path[1024];
     struct { uint64_t t0, t1; uint32_t lr, n; } us[PS3_FT_TIDS];   /* usleep run being merged */
@@ -170,13 +194,13 @@ static inline int ps3_ft_init(void)
             const char* g = getenv("PS3_FTRACE_MERGE_US");
             s->merge = (g ? strtoull(g, 0, 10) : 300ull) * 1000ull;
             const char* kl = getenv("PS3_FTRACE_KINDS");
-            s->kinds = 0xFFFFFFFFu;
+            s->kinds = ~0ull;
             if (kl && *kl) {
                 s->kinds = 0;
                 for (const char* q = kl; *q;) {
                     char* qe; const long k = strtol(q, &qe, 10);
                     if (qe == q) break;
-                    if (k >= 0 && k < 32) s->kinds |= 1u << k;
+                    if (k >= 0 && k < 64) s->kinds |= 1ull << k;
                     q = *qe == ',' ? qe + 1 : qe;
                 }
             }
@@ -218,7 +242,7 @@ static inline void ps3_ft_span(int kind, uint32_t who, uint32_t a, uint32_t b,
     if (__atomic_load_n(&s->on, __ATOMIC_RELAXED) != 2) return;
     if (t1 < s->start) return;
     if (t0 > s->end) { ps3_ft_dump(); return; }
-    if (!(s->kinds >> (kind & 31) & 1u)) return;
+    if (!(s->kinds >> (kind & 63) & 1u)) return;
     const uint32_t i = __atomic_fetch_add(&s->n, 1, __ATOMIC_RELAXED);
     if (i >= s->cap) { __atomic_fetch_add(&s->dropped, 1, __ATOMIC_RELAXED); return; }
     ps3_ft_rec r = { t0, t1, a, b, who, (uint32_t)kind };

@@ -209,8 +209,13 @@ static void lang_init(void)
 
 static bool lang_file_exists(const char* p)
 {
+#ifdef _WIN32   /* (cpu-compat) the 64-bit form: plain stat() fails on a file past 2 GB (a dub .psarc) */
+    struct _stat64 st;
+    return _stat64(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
+#else
     struct stat st;
     return stat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
+#endif
 }
 
 /* The dubs in a folder (dir ends in '/'): each <name>.psarc with its

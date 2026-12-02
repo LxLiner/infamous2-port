@@ -331,8 +331,51 @@ static void test_render_round_trip(void)
     rmdir(dir);
 }
 
+/* GitHub #129: two controller inputs on one control -- "a, paddle1" parses to both, renders
+ * back as a list, and the second-cell rules (keep, add, replace one, swap, clear one) hold. */
+#include "../pad_remap.h"
+static void test_two_pad_inputs(void)
+{
+    PadInputMap m;
+    pim_defaults(&m);
+    assert(pim_parse(&m, "[controller]\ncross = \"a, paddle1\"\n", stderr, "129") == 0);
+    assert(m.pad[PIM_CROSS] == ((1u << 0) | (1u << 16)));
+    char list[128];
+    pim_inputs_text(&m, PIM_SEC_CONTROLLER, PIM_CROSS, list, sizeof list);
+    assert(!strcmp(list, "a, paddle1"));
+    PadInputMap r;
+    pim_defaults(&r);
+    char text[160];
+    snprintf(text, sizeof text, "[controller]\ncross = \"%s\"\n", list);
+    assert(pim_parse(&r, text, stderr, "129b") == 0 && r.pad[PIM_CROSS] == m.pad[PIM_CROSS]);
+    int order[2] = { -1, -1 }, s[2];
+    assert(prm_pad_slots(&m, PIM_CROSS, order, s) == 0 && s[0] == 0 && s[1] == 16);
+    order[0] = 16; order[1] = 0;                       /* a cell keeps what it showed */
+    assert(prm_pad_slots(&m, PIM_CROSS, order, s) == 0 && s[0] == 16 && s[1] == 0);
+    /* the second cell: paddle2 replaces paddle1 only */
+    order[0] = 0; order[1] = 16;
+    assert(prm_assign_pad_slot(&m, PIM_CROSS, 17, 16) == 0);
+    assert(m.pad[PIM_CROSS] == ((1u << 0) | (1u << 17)));
+    /* an empty cell adds; a button another control has: taken, that control gets the old one */
+    PadInputMap q;
+    pim_defaults(&q);
+    const uint32_t sq = q.pad[PIM_SQUARE];             /* x (bit 2) by default */
+    assert(sq == 1u << 2);
+    assert(prm_assign_pad_slot(&q, PIM_CROSS, 2, -1) == 1u << PIM_SQUARE);
+    assert(q.pad[PIM_CROSS] == ((1u << 0) | (1u << 2)) && q.pad[PIM_SQUARE] == 0);
+    pim_defaults(&q);
+    assert(prm_assign_pad_slot(&q, PIM_CROSS, 2, 0) == 1u << PIM_SQUARE);   /* Swap: square gets a */
+    assert(q.pad[PIM_CROSS] == 1u << 2 && q.pad[PIM_SQUARE] == 1u << 0);
+    /* clear one cell */
+    prm_clear(&m, PIM_CROSS, PRM_PAD, 17);
+    assert(m.pad[PIM_CROSS] == 1u << 0);
+    prm_clear(&m, PIM_CROSS, PRM_PAD, -1);
+    assert(m.pad[PIM_CROSS] == 0);
+}
+
 int main(void)
 {
+    test_two_pad_inputs();
     test_defaults();
     test_empty_and_comments();
     test_rebind();

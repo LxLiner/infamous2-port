@@ -1,0 +1,14 @@
+# Input-latency probe run (input064, 2026-11-25; work/maps/input-latency.md section 5): the city still view with
+# camera turns (PAD_SCRIPT, from the anchor). Run with -Extra "PS3_INPUT_PROBE=1" (+ PS3_PAD_VIRTUAL for the event
+# stages through the real controller path); the [inprobe] lines are in the run's stderr.
+#! seconds 240
+#! anchor_range 15:140
+#! savefrom work\saves\first-save\gamedata
+#! pad w4:0x800000:1,w8:0x400000:1,w12:0x800000:1,w16:0x400000:1,w20:0x800000:1,w24:0x400000:1,w28:0x800000:1,w32:0x400000:1,w36:0x800000:1,w40:0x400000:1,w44:0x800000:1,w48:0x400000:1,w52:0x800000:1,w56:0x400000:1
+wait v_02_city_intro 120
+sleep 2
+waitimg city_hud 40,20,340,130 15 120
+sleep 2
+anchor
+at 62
+close

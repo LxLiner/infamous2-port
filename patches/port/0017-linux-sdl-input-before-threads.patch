@@ -1,0 +1,29 @@
+From: SamiEnazi <85966743+SamiEnazi@users.noreply.github.com>
+Subject: [PATCH] Linux: SDL's controller subsystem starts before any other thread (GitHub #120, PR #130)
+
+An intermittent Linux startup abort, "malloc(): unaligned tcache chunk detected": the main thread was loading
+SDL's controller database (cellPadInit's SDL_InitSubSystem) while the RSX thread started SDL video and pumped
+SDL's queue, and sdl2-compat's joystick lists have no lock. cellPad_host_sdl_preinit (engine/libs/input/cellPad.c)
+starts the subsystem here, before the frame clock and the RSX thread exist; cellPadInit still scans and opens
+the pads. Linux only (on Windows the subsystem starts on the host input thread, whose message pump serves SDL's
+hot-plug windows); PS3_PAD_SDL=0 turns it off with the rest of SDL input. Applies on top of 0015.
+diff --git a/main.cpp b/main.cpp
+--- a/main.cpp
++++ b/main.cpp
+@@ -81,6 +81,7 @@ void     ppu_hle_init(void);                  /* firmware import NID -> HLE hand
+ void     ppu_sysprx_register(void);           /* boot-critical CRT (sys_initialize_tls, ...) */
+ void     ppu_fs_register(void);               /* cellFs over the real game directory */
+ void     lv2_init_syscalls(void);             /* the lv2 syscall table */
++void     cellPad_host_sdl_preinit(void);      /* Linux: SDL input before any other thread (#120) */
+ void     cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/system/cellGame.c */
+ int      ppu_run(uint32_t entry_opd, uint32_t stack_top);
+ /* toolkit ppu_loader.cpp (ppu-mem): the guest window's reservation, the hot ranges in large pages
+@@ -768,6 +769,8 @@ int main(int argc, char** argv)
+     ppu_fs_register();       /* cellFs over the game directory */
+     lv2_init_syscalls();     /* the lv2 syscall table */
+ 
++    cellPad_host_sdl_preinit();   /* Linux: SDL input before any other thread exists (#120, PR #130) */
++
+     /* Install the guest-callback hook, then start the frame clock. It no-ops
+      * until the title registers its vblank and flip handlers during init. */
+     g_ps3_guest_caller = harness_guest_caller;

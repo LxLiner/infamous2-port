@@ -3,7 +3,7 @@
 # time-indexed from the anchor (PS3_PAD_REPLAY; the exe needs the toolkit's pad route hook, agent/testspeed).
 # Another route: -Extra "PS3_PAD_REPLAY=S:\...\work\routes\<name>.pad". Windows: set them for the route.
 #! seconds 260
-#! anchor_range 55:100
+#! anchor_range 15:100
 #! savefrom work\saves\first-save\gamedata
 #! replay work\routes\city1.pad
 #! windows 2:16,20:46,48:55

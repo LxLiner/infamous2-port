@@ -1,0 +1,14 @@
+# Fast city fps (2026-11-10): fast_city3's start, the heaviest view only (the dock, 2-12 s after the anchor), close.
+#! seconds 150
+#! anchor_range 15:100
+#! savefrom work\saves\first-save\gamedata
+#! windows 2:12
+wait v_02_city_intro 120
+sleep 2
+waitimg city_hud 40,20,340,130 15 120
+sleep 2
+anchor
+at 8
+shot a8
+at 13
+close

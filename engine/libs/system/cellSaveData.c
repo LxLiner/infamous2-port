@@ -118,6 +118,9 @@ static int savedata_list_dialog(int is_save, uint32_t fixed, uint32_t fixed_n, u
 static const char* savedata_host_str(const char* p)
 {
     uintptr_t v = (uintptr_t)p;
+    /* Translate exactly once: an entry that delegates to another passes the RAW guest address on (GitHub #99:
+     * AutoSave2 passed a translated one; where the guest window lies below 4 GB, which changes per launch, it
+     * was translated again, the folder name came out empty and the game said "error while saving"). */
     if (v && v < 0x100000000ull)
         return (const char*)(vm_base + (uint32_t)v);
     return p;
@@ -1799,9 +1802,11 @@ s32 cellSaveDataAutoSave2(u32 version, const char* dirName,
                            CellSaveDataFileCallback funcFile,
                            u32 container, void* userdata)
 {
-    dirName = savedata_host_str(dirName);
-    printf("[cellSaveData] AutoSave2(version=%u, dir='%s')\n",
-           version, dirName ? dirName : "<null>");
+    {   /* the raw guest address goes on to AutoSave, which translates it (GitHub #99: translated twice) */
+        const char* shown = savedata_host_str(dirName);
+        printf("[cellSaveData] AutoSave2(version=%u, dir='%s')\n",
+               version, shown ? shown : "<null>");
+    }
 
     /* Delegate to the non-_2 entry, which marshals. This used to call
      * savedata_execute(), which invokes funcStat as a HOST function pointer

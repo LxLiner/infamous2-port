@@ -40,7 +40,7 @@ INC = ["include", r"libs\system", r"libs\filesystem", r"libs\input", r"libs\audi
        r"libs\spurs", r"libs\sync", r"libs\codec", r"libs\font", r"libs\misc", r"runtime\spu", r"runtime\platform\win32_include"]
 ENGINE = [r"libs\video\rsx_draw_engine.c", r"libs\video\rsx_dispatch.c", r"libs\video\rsx_vertex_compact.c",
           r"libs\video\rsx_vertex_fetch.c", r"libs\video\rsx_texture_layout.c", r"libs\video\rsx_fp_decompiler.c",
-          r"libs\video\rsx_vp_decompiler.c", r"libs\video\rsx_button_icons.c", r"libs\video\rsx_wtrack.c",
+          r"libs\video\rsx_vp_decompiler.c", r"libs\video\rsx_button_icons.c", r"libs\video\rsx_wtrack.c", r"libs\video\rsx_georeg.c",
           r"libs\video\rsx_split.c", r"runtime\platform\win32_posix_min.c", r"runtime\platform\win32_compat.c"]
 
 

@@ -9,7 +9,7 @@
 //      needed: an encrypted disc image's disc key (.dkey), a PSN copy's license (.rap). Their files are only passed
 //      on, by path, to tools\ps3tool.py (a black box).
 //   3. tools\setup_build.ps1 -Source <the pick> -Cleanup [-Pgo]: it downloads the port's own tools (the prebuilt
-//      engine, clang + lld, an embeddable Python: about 48 MB, tools\slim_assets.json), copies or extracts the game
+//      engine, clang + lld, an embeddable Python: about 110 MB, tools\slim_assets.json), copies or extracts the game
 //      INTO the port's folder (the folder can then be moved or copied anywhere), gets the game's update and the
 //      firmware files from Sony's servers (or RPCS3's copies when it has them: RPCS3 is not needed), builds.
 //      Its lines "== [n/10] <step>" (12 steps with -Pgo), "  progress: <n>% <what>", "== FAILED: <why>",
@@ -54,9 +54,9 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("inFAMOUS 2 Native PC Port (unofficial fan project)")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 Sami Enazi. MIT license.")]
 [assembly: AssemblyTrademark("inFAMOUS is a trademark of Sony Interactive Entertainment LLC. Not affiliated with Sony or Sucker Punch.")]
-[assembly: AssemblyVersion("0.6.1.0")]
-[assembly: AssemblyFileVersion("0.6.1.0")]
-[assembly: AssemblyInformationalVersion("0.6.1")]
+[assembly: AssemblyVersion("0.6.4.0")]
+[assembly: AssemblyFileVersion("0.6.4.0")]
+[assembly: AssemblyInformationalVersion("0.6.4")]
 
 namespace Inf2Setup
 {
@@ -1094,6 +1094,87 @@ namespace Inf2Setup
     // What the player picked, told in one line before anything is downloaded: a game folder (disc or PSN), a disc
     // image (.iso: its PARAM.SFO read with a small ISO 9660 reader, the same as tools\game_source.py's), a PSN
     // package (.pkg: the content id in its header). Setup's scripts check it again, properly.
+    // (hdtex) "HD texture pack" (a separate download, never made on the player's PC): what this PC can do with it, the same rule as the game's menu
+    // (engine/libs/video/rsx_hdtex.c rsx_hdtex_verdict): video memory (2x textures take ~4x), free disk (~3 GB), cores.
+    // A sign, never a block. Video memory from the display adapters' driver keys (qwMemorySize: 64-bit, unlike WMI's).
+    static class HdCheck
+    {
+        public static int Verdict(string folder, out string text)
+        {
+            long vram = 0; string name = "";
+            try
+            {
+                using (var cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                    if (cls != null)
+                        foreach (string sub in cls.GetSubKeyNames())
+                        {
+                            if (sub.Length != 4) continue;
+                            using (var k = cls.OpenSubKey(sub))
+                            {
+                                if (k == null) continue;
+                                long m = 0;
+                                object q = k.GetValue("HardwareInformation.qwMemorySize");
+                                if (q is long) m = (long)q;
+                                else
+                                {
+                                    object d = k.GetValue("HardwareInformation.MemorySize");
+                                    if (d is int) m = (uint)(int)d;
+                                    else if (d is byte[] && ((byte[])d).Length >= 4) m = BitConverter.ToUInt32((byte[])d, 0);
+                                }
+                                if (m > vram) { vram = m; name = (k.GetValue("DriverDesc") as string) ?? ""; }
+                            }
+                        }
+            }
+            catch (Exception) { }
+            double gb = vram / 1073741824.0;
+            bool integrated = vram > 0 && (vram < (2L << 30) || (name.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                                               name.IndexOf("Arc", StringComparison.OrdinalIgnoreCase) < 0));
+            int v = 2;
+            if (vram == 0) { v = 1; text = "could not read this PC's video memory: try it and see"; }
+            else if (integrated || gb < 4.0) { v = 0; text = string.Format("not recommended here: {0}{1:0.#} GB of video memory", integrated ? "shared graphics, " : "", gb); }
+            else if (gb < 6.0) { v = 1; text = string.Format("this PC can, with limits ({0:0.#} GB of video memory)", gb); }
+            else text = string.Format("this PC can handle it ({0:0.#} GB of video memory)", gb);
+            try
+            {
+                string root = Path.GetPathRoot(Path.GetFullPath(string.IsNullOrEmpty(folder) ? "." : folder));
+                long free = new DriveInfo(root).AvailableFreeSpace;
+                if (free < (3L << 30)) { if (v > 1) v = 1; text += string.Format("; only {0:0.#} GB free on {1}", free / 1073741824.0, root.TrimEnd('\\')); }
+            }
+            catch (Exception) { }
+            return v;
+        }
+
+        // settings.ini: PS3_HDTEX=1 / 0, kept with the player's other lines
+        public static bool Saved(string repo)
+        {
+            try
+            {
+                if (repo == null) return false;
+                string p = Path.Combine(repo, "settings.ini");
+                if (!File.Exists(p)) return false;
+                foreach (string l in File.ReadAllLines(p))
+                    if (l.StartsWith("PS3_HDTEX=", StringComparison.Ordinal)) return l.Length > 10 && l[10] != '0';
+            }
+            catch (Exception) { }
+            return false;
+        }
+        public static void Save(string repo, bool on)
+        {
+            if (repo == null) return;
+            try
+            {
+                string p = Path.Combine(repo, "settings.ini");
+                var lines = File.Exists(p) ? new List<string>(File.ReadAllLines(p)) : new List<string>();
+                bool done = false;
+                for (int i = 0; i < lines.Count; i++)
+                    if (lines[i].StartsWith("PS3_HDTEX=", StringComparison.Ordinal)) { lines[i] = "PS3_HDTEX=" + (on ? "1" : "0"); done = true; }
+                if (!done) lines.Add("PS3_HDTEX=" + (on ? "1" : "0"));
+                File.WriteAllLines(p, lines.ToArray());
+            }
+            catch (Exception) { }
+        }
+    }
+
     sealed class Pick
     {
         public string Path, Kind = "", Title = "", Text = "";
@@ -1774,7 +1855,7 @@ namespace Inf2Setup
         public readonly int Files;
         readonly string repo;
         readonly DateTime takenUtc;
-        static readonly string[] GameFiles = { "Infamous2Recomp.exe", "SDL2.dll", "Infamous2Game.dll" };
+        static readonly string[] GameFiles = { "Infamous2Recomp.exe", "SDL2.dll", "Infamous2Game.dll", "Infamous2Game_v2.dll", "nvngx_dlss.dll" };   // _v2: a processor without AVX2
 
         static string SaveDir(string repo) { return Path.Combine(repo, "game\\gamedata\\dev_hdd0\\home\\00000001\\savedata"); }
         static string BuildDir(string repo) { return Path.Combine(repo, "work\\port\\build"); }
@@ -2010,7 +2091,7 @@ namespace Inf2Setup
         // A MISS row of the checks (tools\setup_common.ps1 Get-SetupChecks) -> its exit code.
         static int CheckCode(string n)
         {
-            if (n == "64-bit Windows" || n == "CPU with AVX2" || n == "Vulkan graphics driver") return PcCannot;
+            if (n == "64-bit Windows" || n == "Processor" || n == "Vulkan graphics driver") return PcCannot;
             if (n == "Game disc folder" || n == "Game (digital)" || n == "Game folder" || n == "Game disc image" || n == "Game package (PSN)" || n == "Game files") return NotGameFolder;
             if (n.StartsWith("Game disc", StringComparison.Ordinal)) return NotThisGame;
             if (n == "Port folder's drive" || n == "Game folder's drive") return BadDrive;
@@ -2085,7 +2166,7 @@ namespace Inf2Setup
         // (MainForm.StepWeight / StepWeightPgo, SubNames, SubWeight): 10 steps, or 12 with -Pgo (--pgo).
         sealed class BuildProgress
         {
-            // (v0.6.0) step 2 = the port's tools (48 MB), step 3 = the game copied in + Sony's update and firmware (433 MB)
+            // (v0.6.0) step 2 = the port's tools (110 MB), step 3 = the game copied in + Sony's update and firmware (433 MB)
             static readonly double[] StepWeight = { 0, 1, 4, 25, 1, 0, 0, 1, 66, 1, 1 };
             static readonly double[] StepWeightPgo = { 0, 1, 3, 17, 1, 0, 0, 1, 30, 25, 20, 1, 1 };
             static readonly string[] StepText = { "", "Checking your PC and your game", "Downloading the port's tools",
@@ -2685,6 +2766,8 @@ namespace Inf2Setup
         readonly LinkLabel license, details, copyLog, again;
         readonly CheckBox pgoBox;        // "Optimise for this PC": setup_build.ps1 -Pgo
         readonly Label pgoNote;
+        readonly CheckBox hdBox;         // (hdtex) "HD texture pack": PS3_HDTEX in settings.ini
+        readonly Label hdNote;
         readonly TextBox logBox;
         readonly System.Windows.Forms.Timer pump, anim;
         bool showLog, forceClose;
@@ -2756,7 +2839,7 @@ namespace Inf2Setup
             status = Center("", Theme.Bold, Theme.Text, S(352), S(28));
             line = Center(Intro, Theme.Body, Theme.Dim, S(392), S(70));
             // (no license to accept any more: nothing of Microsoft's is downloaded)
-            license = Theme.Link("Downloads about 48 MB of the port's tools from GitHub, and your game's update from Sony", Theme.Small);
+            license = Theme.Link("Downloads about 110 MB of the port's tools from GitHub, and your game's update from Sony", Theme.Small);
             license.LinkArea = new LinkArea(0, 0);
             license.Location = new Point((cw - license.PreferredWidth) / 2, S(520));
 
@@ -2780,6 +2863,28 @@ namespace Inf2Setup
             pgoNote.Location = new Point(px + pw + S(6), S(476) + (pgoBox.PreferredSize.Height - pgoNote.PreferredHeight) / 2);
             pgoNote.Click += delegate { pgoBox.Checked = !pgoBox.Checked; };
 
+            // (hdtex) "HD texture pack": use the pack in <port>\hdtex (a separate download); the sign says what this PC can do
+            hdBox = new CheckBox();
+            hdBox.Text = "HD texture pack (when installed)";
+            hdBox.Font = Theme.Body; hdBox.ForeColor = Theme.Text; hdBox.BackColor = Theme.Bg;
+            hdBox.FlatStyle = FlatStyle.Flat;
+            hdBox.FlatAppearance.BorderColor = Theme.Dim;
+            hdBox.FlatAppearance.CheckedBackColor = Theme.Bg;
+            hdBox.FlatAppearance.MouseOverBackColor = Theme.Bg;
+            hdBox.FlatAppearance.MouseDownBackColor = Theme.Bg;
+            hdBox.AutoSize = true; hdBox.UseMnemonic = false; hdBox.Cursor = Cursors.Hand;
+            hdBox.Checked = HdCheck.Saved(repo);
+            string hdWhy;
+            int hdV = HdCheck.Verdict(repo ?? dir, out hdWhy);
+            hdNote = new Label();
+            hdNote.AutoSize = true; hdNote.UseMnemonic = false; hdNote.Font = Theme.Small;
+            hdNote.ForeColor = hdV == 2 ? Color.FromArgb(120, 200, 140) : hdV == 1 ? Color.FromArgb(230, 175, 70) : Color.FromArgb(235, 100, 90);
+            hdNote.Text = (hdV == 2 ? "\u2713 " : hdV == 1 ? "\u26A0 " : "\u2717 ") + hdWhy;
+            int hw = hdBox.PreferredSize.Width, hn = hdNote.PreferredWidth, hx = Math.Max(S(14), (cw - hw - S(6) - hn) / 2);
+            hdBox.Location = new Point(hx, S(498));
+            hdNote.Location = new Point(hx + hw + S(6), S(498) + (hdBox.PreferredSize.Height - hdNote.PreferredHeight) / 2);
+            hdNote.Click += delegate { hdBox.Checked = !hdBox.Checked; };
+
             details = Theme.Link("Details", Theme.Small);
             details.Location = new Point(S(18), S(BaseH) - S(32));
             details.LinkClicked += delegate { ToggleLog(); };
@@ -2799,7 +2904,7 @@ namespace Inf2Setup
             logBox.Location = new Point(S(14), S(BaseH));
             logBox.Size = new Size(cw - S(28), S(LogH) - S(14));
 
-            Controls.AddRange(new Control[] { logo, title, sub, pickHead, pickLine, pickFolder, pickFile, big, bar, status, line, pgoBox, pgoNote, license, details, copyLog, again, logBox });
+            Controls.AddRange(new Control[] { logo, title, sub, pickHead, pickLine, pickFolder, pickFile, big, bar, status, line, pgoBox, pgoNote, hdBox, hdNote, license, details, copyLog, again, logBox });
             AcceptButton = big;
             // dropped anywhere on the window (each control takes it, not only the bare form)
             AllowDrop = true;
@@ -2887,6 +2992,7 @@ namespace Inf2Setup
             }
             license.Visible = s == State.Start || s == State.Failed;
             pgoBox.Visible = pgoNote.Visible = s == State.Start || s == State.Failed;
+            hdBox.Visible = hdNote.Visible = s == State.Start || s == State.Failed;
             pickHead.Visible = pickLine.Visible = s != State.Done;
             pickFolder.Visible = pickFile.Visible = s == State.Start || s == State.Failed;
             copyLog.Visible = s == State.Failed;
@@ -3186,7 +3292,7 @@ namespace Inf2Setup
             {
                 if (r.Ok != false) continue;
                 string n = r.Name;
-                if (n == "64-bit Windows" || n == "CPU with AVX2" || n == "Vulkan graphics driver") { Fail("This PC can't run the game: " + r.Detail + "."); return; }
+                if (n == "64-bit Windows" || n == "Processor" || n == "Vulkan graphics driver") { Fail("This PC can't run the game: " + r.Detail + "."); return; }
                 if (n == "Disc key" || n == "License (.rap)")
                 {
                     if (AskKey(n == "Disc key" ? "disc-key" : "rap")) { FindThenCheck(); return; }
@@ -3260,7 +3366,7 @@ namespace Inf2Setup
         // ---------------------------------------------------------- progress
 
         // How much of the whole build each step of setup_build.ps1 is (percent, on the test PC).
-        // (v0.6.0) step 2 = the port's tools (48 MB), step 3 = the game copied in + Sony's update and firmware (433 MB)
+        // (v0.6.0) step 2 = the port's tools (110 MB), step 3 = the game copied in + Sony's update and firmware (433 MB)
         static readonly double[] StepWeight = { 0, 1, 3, 30, 1, 0, 0, 1, 62, 1, 1 };
         // With "Optimise for this PC" (-Pgo, 12 steps): 8 = translate + the training build, 9 = the training
         // (the game plays by itself), 10 = the final compile.
@@ -3506,6 +3612,7 @@ namespace Inf2Setup
                 bar.Value = 1;
                 ExitCode = 0;
                 FinishUpdate(true);
+                HdCheck.Save(repo, hdBox.Checked);   // (hdtex) after the player's settings.ini is back
                 SetState(State.Done);
                 if (opt.Update) line.Text = "Updated" + (string.IsNullOrEmpty(opt.To) ? "" : " to " + opt.To) + (pgoUsed ? ", optimised for this PC" : "") +
                                             ". Your saves, settings, mods and controls are kept." + PgoLine();

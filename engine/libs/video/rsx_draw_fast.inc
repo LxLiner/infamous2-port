@@ -53,6 +53,7 @@
  * PS3RECOMP_ENG_FASTDRAW=0: every draw through the whole tail, as before.
  */
 
+static void sst_note(void);               /* (sortstat) rsx_draw_sortstat.inc */
 static int s_fd_on = -1;                  /* 1 on (default), 0 off, -1 not read yet */
 /* s_fd_verify (PS3RECOMP_ENG_FASTDRAW_VERIFY) is declared with the pair memo (rsx_draw_engine.c) */
 static int s_fd_skipfp;                   /* fd_skipfp_set calls (the first is the registration's own) */
@@ -119,7 +120,7 @@ static void fd_init(void)
 static inline int fd_takes(u32 n_draw)
 {
     return s_ic_hit && dc.vbuf && s_ic_cur && s_ic_cur->ibuf && s_ic_cur->n_draw == n_draw &&
-           g.be->bind_vs_constants_range && !g.vpc_full && (!g.be->set_hud || s_hud_n == 0) &&
+           g.be->bind_vs_constants_range && !g.vpc_full && (!g.be->set_hud || s_fd_hud_block == 0) &&
            __atomic_load_n(&s_fd_skipfp, __ATOMIC_RELAXED) <= 1;
 }
 
@@ -174,6 +175,7 @@ static void fd_compute(fd_plan* p, rsx_topology topology, const rsx_vertex_layou
         p->xf[5] = -((vp->translate[1] - H * 0.5f) / (H * 0.5f));
         p->xf[6] = vp->translate[2];
     }
+    if (g.be->get_jitter && s_jit_ok) eng_jitter_add(p->xf);   /* [up] the previous draw's state: its jitter rule */
     const rsx_fp_constant_block* fc = s_dl.fp_constants;
     const u32 nslots = fc->count ? fc->count : 1u;
     p->fp_bytes = (nslots + 1u) * 16u;
@@ -185,7 +187,7 @@ static void fd_compute(fd_plan* p, rsx_topology topology, const rsx_vertex_layou
       const int bottom = (win >> 12) & 1;
       alpha[1] = bottom ? -1.0f : 1.0f;
       alpha[2] = bottom ? (float)(win & 0xFFFu) : 0.0f;
-      alpha[3] = 0.0f; }
+      alpha[3] = rsx_fp_wpos_inv_y(); }   /* [live] the WPOS / DDX / DDY scale */
     /* the dynamic state: sent again only when what it is made from changed */
     const u32 sh = rsx_dsp_reg(&g.rsx, M_SCISSOR_HORIZONTAL), sv = rsx_dsp_reg(&g.rsx, M_SCISSOR_VERTICAL);
     p->sc_send = sh != s_dl.dyn[0] || sv != s_dl.dyn[1];
@@ -203,14 +205,38 @@ static void fd_compute(fd_plan* p, rsx_topology topology, const rsx_vertex_layou
     p->ibuf = s_ic_cur->ibuf; p->icount = n_draw;
 }
 
-/* The short tail (see the top of this file). */
-static void fd_draw(u32 prim, rsx_topology topology, const rsx_vertex_layout_plan* layout, u32 n_draw)
+/* (S1, budget) PS3RECOMP_ENG_TEXFAST (default on; PS3RECOMP_DRAWFAST bit 64 in the in-run A/B): a texture-change
+ * draw -- programs, render state and targets the previous draw's, the texture units and the pipeline found again --
+ * with resident vertices and plain units (none state-dependent, no depth bounds, no framebuffer fetch, no vertex
+ * textures) takes the short tail too, sending its textures (and its pipeline when that changed) before it:
+ * fd_draw_ex(.., tex = 1). The backend repeats its record with the new units' set (rsx_vulkan_backend.c,
+ * vk_fd_tex_set). 11% of the draws at m08, which went through the whole tail and the whole backend body. */
+u64 g_eng_fd_tex[8];   /* [0..3] the backend's (vk_fd_tex_set); [4] engine texture tails, [5] not: units, [6] not: vertices */
+static int s_tf_on = -1;
+static inline int eng_texfast_on(void)
+{
+    const int lab = g_ps3_lab[PS3_LAB_DRAWFAST];
+    if (__builtin_expect(lab >= 0, 0)) return (lab & 64) != 0;
+    if (__builtin_expect(s_tf_on < 0, 0)) { const char* e = getenv("PS3RECOMP_ENG_TEXFAST"); s_tf_on = !(e && *e == '0'); }
+    return s_tf_on;
+}
+static struct {                           /* (S1) the texture draw's sends (fd_draw_ex tex = 1) */
+    const u32* tex; const rsx_be_sampler_desc* samp; u32 mask;
+    u32 pipeline; int pipe_send;
+} s_fdx;
+
+/* The short tail (see the top of this file). tex: a texture draw (S1) -- the surface stamps, texture flags and
+ * fragment block are this draw's own already (dl_surf_take, sink_bind_textures, eng_pipeline_get ran), and its
+ * textures (s_fdx) are sent. */
+static void fd_draw_ex(u32 prim, rsx_topology topology, const rsx_vertex_layout_plan* layout, u32 n_draw, int tex)
 {
     /* the tail's effects for a reused draw, in its order: dl_surf_take's
      * stamps, dl_tex_take's flags, the pipeline's fragment-constant block */
-    for (u32 i = 0; i < s_dl.nbumps; i++) g.surfaces[s_dl.bumps[i]].stamp = ++s_surf_clock;
-    s_dbz.unit = 0; s_fbf.cand = 0; s_fbf.applied = 0; s_tex_volatile = 0;
-    s_fbf.applied = s_dl.fbf_applied; g.fp_constants = s_dl.fp_constants;
+    if (!tex) {
+        for (u32 i = 0; i < s_dl.nbumps; i++) g.surfaces[s_dl.bumps[i]].stamp = ++s_surf_clock;
+        s_dbz.unit = 0; s_fbf.cand = 0; s_fbf.applied = 0; s_tex_volatile = 0;
+        s_fbf.applied = s_dl.fbf_applied; g.fp_constants = s_dl.fp_constants;
+    }
     const u32 fp_bytes = fd_fp_bytes();
     if (g.fp_cb_cap < fp_bytes) {
         u8* nb = (u8*)realloc(g.fp_cb, fp_bytes);
@@ -228,6 +254,10 @@ static void fd_draw(u32 prim, rsx_topology topology, const rsx_vertex_layout_pla
                                   RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL, 1.0f, 0);
         g.zdepths[zslot].cleared = 1;
         g.zdepths[zslot].had_write = 0;
+    }
+    if (tex) {   /* (S1) as the tail sends them (before the constants: the backend only keeps them) */
+        if (s_fdx.pipe_send) g.be->bind_pipeline(g.be->user, s_fdx.pipeline);
+        g.be->bind_textures(g.be->user, s_fdx.tex, s_fdx.samp, s_fdx.mask);
     }
     if (g.be->vs_constants_gen) g.be->vs_constants_gen(g.be->user, p.gen);
     g.be->bind_vs_constants_range(g.be->user, g.rsx.constants, g.vpc_lo, g.vpc_n, p.xf, sizeof p.xf, ENG_VP_CB_BYTES);
@@ -253,9 +283,12 @@ static void fd_draw(u32 prim, rsx_topology topology, const rsx_vertex_layout_pla
         g.zdepths[zslot].snapshot_valid = 0; g.zdepths[zslot].crop_z_valid = 0;
         g.zdepths[zslot].snapshot_rgba_valid = 0; g.zdepths[zslot].crop_valid = 0;
     }
-    s_fdn.fast++;
+    if (tex) g_eng_fd_tex[4]++; else s_fdn.fast++;
     dl_end();
+    sst_note();   /* (sortstat) PS3RECOMP_ENG_SORT_STATS, rsx_draw_sortstat.inc */
 }
+static void fd_draw(u32 prim, rsx_topology topology, const rsx_vertex_layout_plan* layout, u32 n_draw)
+{ fd_draw_ex(prim, topology, layout, n_draw, 0); }
 
 /* ---- VERIFY: a recording copy of the backend's table ------------------------ */
 typedef struct {
@@ -275,6 +308,7 @@ static struct {
     rsx_draw_backend be;
     fdv_state sent, before;
     int armed;                            /* the draw being run is one fd_draw would have taken */
+    int tex;                              /* (S1) ... a texture draw: its textures and pipeline are sent (fd_draw_ex) */
     int dry;                              /* VERIFY=2: fd_draw's dry run -- record, do not forward */
     u32 n_clear;                          /* clear_depth_stencil calls of this draw */
     fd_plan plan;
@@ -426,7 +460,7 @@ static void fdv_dry_run(rsx_topology topology, const rsx_vertex_layout_plan* lay
     /* the production code, its sends recorded and not forwarded */
     s_fdv.n_gen = s_fdv.n_vsr = s_fdv.n_vsf = s_fdv.n_ps = s_fdv.n_draw = s_fdv.n_clear = 0; s_fdv.kind = 0;
     s_fdv.dry = 1;
-    fd_draw(g.rsx.current_primitive, topology, layout, n_draw);
+    fd_draw_ex(g.rsx.current_primitive, topology, layout, n_draw, s_fdv.tex);
     s_fdv.dry = 0;
     /* what it left */
     s_fdv2.surf_clock = s_surf_clock; s_fdv2.guest_draws = g.guest_draws; s_fdv2.nb = nb;
@@ -514,8 +548,9 @@ static void fdv_dry_check(void)
 
 /* Before the tail of a draw fd_draw would have taken: the plan, and what the
  * backend holds now (VERIFY=2: fd_draw itself run dry first). */
-static void fdv_arm(rsx_topology topology, const rsx_vertex_layout_plan* layout, u32 n_draw)
+static void fdv_arm(rsx_topology topology, const rsx_vertex_layout_plan* layout, u32 n_draw, int tex)
 {
+    s_fdv.tex = tex;
     if (s_fd_verify >= 2) fdv_dry_run(topology, layout, n_draw);
     const u32 b = fd_fp_bytes();
     if (b > s_fdv.ps_cap) {
@@ -534,6 +569,7 @@ static void fdv_arm(rsx_topology topology, const rsx_vertex_layout_plan* layout,
 static void fdv_check(void)
 {
     s_fdv.armed = 0;
+    if (s_fdv.tex) g_eng_fd_tex[7]++;     /* (S1) texture draws verified */
     s_fdv.checked++;
     if (s_fdv2.on) fdv_dry_check();   /* VERIFY=2 */
     const fd_plan* p = &s_fdv.plan;
@@ -546,11 +582,19 @@ static void fdv_check(void)
           (s_fdv.topo != p->topology || s_fdv.vbuf != p->vbuf || s_fdv.vcount != p->vcount || s_fdv.stride != p->stride ||
            s_fdv.ibuf != p->ibuf || s_fdv.icount != p->icount), "draw-arguments");
     FDV_W(a->tgt_ok != b->tgt_ok || a->ntgt != b->ntgt || a->tdepth != b->tdepth || memcmp(a->tgt, b->tgt, sizeof a->tgt), "targets");
+    if (s_fdv.tex) {   /* (S1) a texture draw sends them: what fd_draw_ex sends (s_fdx) must be the tail's */
+        FDV_W(!a->pipe_ok || a->pipe != s_fdx.pipeline || (!s_fdx.pipe_send && (!b->pipe_ok || b->pipe != a->pipe)), "pipeline");
+        int ts = a->tex_ok && a->tmask == s_fdx.mask;
+        for (u32 i = 0; ts && i < RSX_BE_MAX_TEXTURES; i++)
+            if (((s_fdx.mask >> i) & 1u) && (a->tex[i] != s_fdx.tex[i] || memcmp(&a->samp[i], &s_fdx.samp[i], sizeof a->samp[i]))) ts = 0;
+        FDV_W(!ts, "textures");
+    } else {
     FDV_W(a->pipe_ok != b->pipe_ok || a->pipe != b->pipe, "pipeline");
     int tex_same = a->tex_ok == b->tex_ok && a->tmask == b->tmask && !memcmp(a->tex, b->tex, sizeof a->tex);
     for (u32 i = 0; tex_same && i < RSX_BE_MAX_TEXTURES; i++)
         if (((a->tmask >> i) & 1u) && memcmp(&a->samp[i], &b->samp[i], sizeof a->samp[i])) tex_same = 0;
     FDV_W(!tex_same, "textures");
+    }
     FDV_W(a->vtex_ok != b->vtex_ok || a->vmask != b->vmask || memcmp(a->vtex, b->vtex, sizeof a->vtex), "vertex-textures");
     FDV_W(a->vp_ok != b->vp_ok || memcmp(a->vp, b->vp, sizeof a->vp), "viewport");
     FDV_W(a->hud_ok != b->hud_ok || a->hud != b->hud, "hud");
@@ -600,6 +644,13 @@ static void fd_report(void)
                         pn > 0 ? 100.0 * s_fd2n.way0 / pn : 0.0, pn > 0 ? 100.0 * s_fd2n.wayn / pn : 0.0,
                         pn > 0 ? 100.0 * s_fd2n.miss / pn : 0.0,
                         g_eng_fd2[1] ? 100.0 * g_eng_fd2[0] / g_eng_fd2[1] : 0.0, (unsigned long long)g_eng_fd2[1]); }
+    if (k > 0 && k < (int)sizeof line - 300)   /* (S1) PS3RECOMP_ENG_TEXFAST */
+        k += snprintf(line + k, sizeof line - (size_t)k, "; texture draws: short tail %.1f%% of draws (not: units %.1f%%,"
+                      " vertices %.1f%%), backend records %.1f%% (not: own target sampled %.1f%%, set %.1f%%), verified %llu",
+                      (double)g_eng_fd_tex[4] * d, (double)g_eng_fd_tex[5] * d, (double)g_eng_fd_tex[6] * d,
+                      (double)g_eng_fd_tex[0] * d, (double)g_eng_fd_tex[1] * d, (double)g_eng_fd_tex[2] * d,
+                      (unsigned long long)g_eng_fd_tex[7]);
+    for (u32 i = 0; i < 7u; i++) g_eng_fd_tex[i] = 0;
     if (s_fd_verify && k > 0 && k < (int)sizeof line - 400)
         k += snprintf(line + k, sizeof line - (size_t)k, "; VERIFY: %llu draws checked, %llu differences;"
                       " backend %llu checked, %llu differences; pair ways %llu checked, %llu differences;"

@@ -13,6 +13,10 @@
  * small (tests). What the set saves was measured on an RTX 2070 Super (the
  * kLowEnd comment): ~20% of the GPU frame and ~0.25 GB; a 4 GB card itself
  * was not available.
+ * [lod] Integrated graphics only (not a small card, not PS3RECOMP_LOWEND=1
+ * alone): Detail distance starts at Low too, by the same rule (the player's
+ * own choice, a variable or a line in the file, is kept). It is not part of
+ * the presets' buttons.
  *
  * The Graphics page's "Low-end PC" / "Standard" buttons set all of them at
  * once, as the player's choice (live where the module takes it, saved). */
@@ -55,6 +59,7 @@ extern "C" int vk_overlay_lowend_auto(unsigned vram_mb, int integrated, const ch
     else if (f && f[0] == '1' && !f[1]) low = 1;
     else low = integrated || (vram_mb && vram_mb <= LOWEND_VRAM_MB);
     s_le_mb = vram_mb; s_le_integrated = integrated; s_le_auto = low;
+    rsx_hdtex_set_vram(vram_mb, integrated);   /* (hdtex) the pack's size limit for this card */
     if (!low) {
         fprintf(stderr, "[lowend] %s, %u MB of video memory: the standard settings%s\n", gpu ? gpu : "GPU", vram_mb,
                 f && f[0] == '0' && !f[1] ? " (PS3RECOMP_LOWEND=0)" : "");
@@ -80,6 +85,19 @@ extern "C" int vk_overlay_lowend_auto(unsigned vram_mb, int integrated, const ch
         if (v >= 0) snprintf(s_start[v], sizeof s_start[v], "%s", lo);
         if (k < (int)sizeof list - 80) k += snprintf(list + k, sizeof list - (size_t)k, " %s=%s (was %s)", var, lo, was);
         n++;
+    }
+    if (integrated) {                        /* [lod] fewer detailed models: the draws an integrated GPU has no time for */
+        const int v = V_DETAIL;
+        const bool players = overlay_off() ? getenv(kVar[v]) != NULL : (s_env_set[v] || s_saved[v][0] != 0);
+        const char* now = getenv(kVar[v]);
+        if (players) {
+            if (k < (int)sizeof list - 80) k += snprintf(list + k, sizeof list - (size_t)k, " %s=%s (yours, kept)", kVar[v], now ? now : "");
+        } else if (!(now && !strcmp(now, "low"))) {
+            ps3_setting_apply(kVar[v], "low");
+            snprintf(s_start[v], sizeof s_start[v], "low");
+            if (k < (int)sizeof list - 80) k += snprintf(list + k, sizeof list - (size_t)k, " %s=low (was %s)", kVar[v], now && *now ? now : "normal");
+            n++;
+        }
     }
     s_le_changed = n;
     fprintf(stderr, "[lowend] %s, %u MB of video memory%s%s: low-end defaults for %d setting(s):%s\n",

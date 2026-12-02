@@ -1,0 +1,34 @@
+From: SamiEnazi <85966743+SamiEnazi@users.noreply.github.com>
+Subject: [PATCH] the settings file after a start without arguments (GitHub #121)
+
+Started with no ELF (bare_start, 0012), the game gets tools\play.ps1's variables in main,
+after the engine's overlay read its settings at static start without them: no
+PS3RECOMP_VK_WINDOW, so settings.ini was not read and the menu had nowhere to save.
+main now calls vk_overlay_settings_after_start() once they are set (a no-op when the
+file was read already, e.g. a start from Play Infamous.cmd).
+
+---
+diff --git a/main.cpp b/main.cpp
+index 1c05d70..9f2bf21 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -661,6 +661,9 @@ static int bare_start(int* argc, char*** argv)
+ extern "C" void infamous2_gpu_light_install(void);   /* gpu_light.c */
+ extern "C" void infamous2_gpu_ssao_install(void);    /* gpu_ssao.c */
+ extern "C" void infamous2_edge_watch_install(void);  /* edge_watch.c (PS3_EDGE_WATCH) */
++#ifdef _WIN32
++extern "C" void vk_overlay_settings_after_start(void);   /* engine libs/video/vk_overlay.cpp (GitHub #121) */
++#endif
+ 
+ int main(int argc, char** argv)
+ {
+@@ -668,6 +671,9 @@ int main(int argc, char** argv)
+     /* No ELF given: a launcher started the exe itself (bare_start above, GitHub #29). */
+     if (argc < 2 && bare_start(&argc, &argv) < 0)
+         return 2;
++    /* (GitHub #121) the settings file now that the launcher's variables are set: the static start
++     * read nothing without them, and the menu saved nowhere */
++    vk_overlay_settings_after_start();
+ #endif
+     if (argc < 2) {
+         printf("usage: %s <PPU ELF>\n", argv[0]);

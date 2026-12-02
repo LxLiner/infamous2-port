@@ -1558,9 +1558,51 @@ static inline int spu_cmd_plain_xfer(uint32_t cmd)
     const uint32_t hi = cmd & ~3u;
     return (hi == 0x20u || hi == 0x40u) && cmd <= 0x43u;
 }
+/* (sz1, bench only) PS3_DBG_DMA_DELAY_NS=<ns>: a delay per SPU MFC command (every PUT/GET/list/atomic command that
+ * reaches spu_mfc_cmd_fast: the lifted jobs' and the runner's staging DMAs, on every thread that runs SPU code), a
+ * causal test of the runtime's per-command cost (M8's size). PS3_DBG_DMA_DELAY_KIND=spin (default mwait: MONITORX/
+ * MWAITX, no power); PS3_DBG_DMA_DELAY_WHERE=pool|main|all (default all). PS3_LIVEAB's PS3_DBG_DMA_DELAY_NS overrides;
+ * each thread adds its delays to g_ps3_liveab_ev in batches of 64. Off: this call, a load, a compare. */
+#include "../../include/ps3emu/ps3_dbgdelay.h"
+#if defined(__GNUC__) && defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <pthread.h>
+extern volatile int g_ps3_lab[] __attribute__((weak));                    /* ps3_liveab.c (absent from test builds) */
+extern volatile unsigned long long g_ps3_liveab_ev __attribute__((weak));
+#endif
+static __attribute__((noinline)) void spu_dbg_dma_delay(void)
+{
+#if defined(__GNUC__) && defined(__linux__)
+    static int ns = -1, spin, where;
+    static SPU_THREAD_LOCAL int t_kind = -1;   /* 0 main thread, 1 pool (ps3-spuj*), 2 other */
+    static SPU_THREAD_LOCAL unsigned t_n;
+    int v = ns;
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("PS3_DBG_DMA_DELAY_NS"); v = e ? atoi(e) : 0;
+        const char* k = getenv("PS3_DBG_DMA_DELAY_KIND"); spin = k && !strcmp(k, "spin");
+        const char* w = getenv("PS3_DBG_DMA_DELAY_WHERE"); where = !w ? 0 : !strcmp(w, "pool") ? 2 : !strcmp(w, "main") ? 1 : 0;
+        if (v > 0) fprintf(stderr, "[dbg] PS3_DBG_DMA_DELAY_NS=%d (%s, where %d) per MFC command\n", v, spin ? "spin" : "mwait", where);
+        ns = v;
+    }
+    if (&g_ps3_lab) { const int lab = g_ps3_lab[9 /* PS3_LAB_DMA_DELAY */]; if (lab >= 0) v = lab; }
+    if (__builtin_expect(v <= 0, 1)) return;
+    if (where) {
+        if (t_kind < 0) {
+            char nm[16] = "";
+            pthread_getname_np(pthread_self(), nm, sizeof nm);
+            t_kind = syscall(SYS_gettid) == getpid() ? 0 : !strncmp(nm, "ps3-spuj", 8) ? 1 : 2;
+        }
+        if ((where == 1 && t_kind != 0) || (where == 2 && t_kind != 1)) return;
+    }
+    if (&g_ps3_liveab_ev && (++t_n & 63u) == 0) __atomic_add_fetch(&g_ps3_liveab_ev, 64, __ATOMIC_RELAXED);
+    ps3_dbg_wait_ns((uint64_t)v, spin);
+#endif
+}
 /* Returns 1 when handled. The caller has already run the job-recorder wrch hook. */
 static inline int spu_mfc_cmd_fast(spu_context* ctx, uint32_t cmd)
 {
+    spu_dbg_dma_delay();   /* (sz1) bench only, default off: a call, no branch in the callers (their PGO profiles stay) */
     if (!spu_cmd_plain_xfer(cmd) || ctx->policy_mode || ctx->image_id == 2) return 0;
     if (__builtin_expect(__atomic_load_n(&g_spu_fastch, __ATOMIC_ACQUIRE) <= 0, 0)) {
         if (g_spu_fastch < 0 && spu_fastch_init() > 0) {} else return 0;
@@ -1586,9 +1628,70 @@ static inline void spu_mfc_tagupd_do(spu_context* ctx, uint32_t v)
     }
 }
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
+/* (deck) PS3_SPU_DMASTAT=<seconds>: DMA commands, bytes and TSC cycles in this function, per resident job
+ * overlay (job module id; 0 = none), printed every <seconds>. Off: one load and a branch. */
+static int s_dmastat = -1, s_ds_ovl = -1;   /* PS3_SPU_DMASTAT_OVL=<id>: that overlay's DMA sites too */
+static unsigned long long s_ds_n[256], s_ds_b[256], s_ds_c[256], s_ds_t0;
+static struct { uint32_t key; unsigned long long n, b; } s_ds_site[512];   /* key = pc | cmd << 20 */
+static __attribute__((noinline, cold)) void spu_dmastat_print(unsigned long long now)
+{
+    static int lk;
+    if (__atomic_exchange_n(&lk, 1, __ATOMIC_ACQUIRE)) return;
+    if (!s_ds_t0 || now - s_ds_t0 < (unsigned long long)s_dmastat * 2400000000ull) {
+        if (!s_ds_t0) s_ds_t0 = now;
+        __atomic_store_n(&lk, 0, __ATOMIC_RELEASE); return;
+    }
+    s_ds_t0 = now;
+    unsigned long long tn = 0, tc = 0;
+    for (int i = 0; i < 256; i++) { tn += s_ds_n[i]; tc += s_ds_c[i]; }
+    fprintf(stderr, "[dmastat] %llu cmds, %llu Mcyc:", tn, tc / 1000000ull);
+    for (int i = 0; i < 256; i++)
+        if (s_ds_c[i] > tc / 200)
+            fprintf(stderr, " | ovl %d: %llu cmds %llu KB %llu Mcyc", i, s_ds_n[i], s_ds_b[i] >> 10, s_ds_c[i] / 1000000ull);
+    fputc('\n', stderr);
+    if (s_ds_ovl >= 0) {
+        fprintf(stderr, "[dmastat] ovl %d sites (pc cmd: cmds, avg bytes):", s_ds_ovl);
+        for (int r = 0; r < 24; r++) {
+            int bi = -1; unsigned long long bn = 0;
+            for (int i = 0; i < 512; i++) if (s_ds_site[i].n > bn) { bn = s_ds_site[i].n; bi = i; }
+            if (bi < 0) break;
+            fprintf(stderr, " | %05X %02X: %llu, %llu", s_ds_site[bi].key & 0xFFFFFu, s_ds_site[bi].key >> 20, bn, s_ds_site[bi].b / bn);
+            s_ds_site[bi].n = 0;
+        }
+        fputc('\n', stderr);
+        memset(s_ds_site, 0, sizeof s_ds_site);
+    }
+    memset(s_ds_n, 0, sizeof s_ds_n); memset(s_ds_b, 0, sizeof s_ds_b); memset(s_ds_c, 0, sizeof s_ds_c);
+    __atomic_store_n(&lk, 0, __ATOMIC_RELEASE);
+}
 /* Called from the lifted code's inline wrch (spu_helpers.h), recorder off. */
 void spu_wrch_cmd_fast(spu_context* ctx, uint32_t cmd)
 {
+    if (__builtin_expect(s_dmastat != 0, 0)) {
+        if (s_dmastat < 0) {
+            const char* e = getenv("PS3_SPU_DMASTAT"); s_dmastat = e ? atoi(e) : 0;
+            const char* o = getenv("PS3_SPU_DMASTAT_OVL"); s_ds_ovl = o ? atoi(o) : -1;
+            if (!s_dmastat) goto plain;
+        }
+        const unsigned long long t0 = __builtin_ia32_rdtsc();
+        const int o = ctx->resident_ovl & 255;
+        const uint32_t sz = ctx->mfc_size;
+        if (!spu_mfc_cmd_fast(ctx, cmd)) spu_wrch(ctx, MFC_Cmd, spu_make_preferred_u32(cmd));
+        const unsigned long long t1 = __builtin_ia32_rdtsc();
+        __atomic_fetch_add(&s_ds_n[o], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_ds_b[o], sz, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_ds_c[o], t1 - t0, __ATOMIC_RELAXED);
+        if (o == s_ds_ovl) {   /* racy diagnostics: a lost count is fine */
+            const uint32_t key = ((uint32_t)ctx->pc & 0xFFFFFu) | (cmd & 0xFFu) << 20;
+            uint32_t h = (key * 2654435761u) >> 23;
+            for (int k = 0; k < 16; k++, h = (h + 1) & 511u) {
+                if (s_ds_site[h].key == key || !s_ds_site[h].n) { s_ds_site[h].key = key; s_ds_site[h].n++; s_ds_site[h].b += sz; break; }
+            }
+        }
+        if (ctx->spu_id == 0 || (s_ds_n[o] & 4095) == 0) spu_dmastat_print(t1);
+        return;
+    }
+plain:
     if (!spu_mfc_cmd_fast(ctx, cmd)) spu_wrch(ctx, MFC_Cmd, spu_make_preferred_u32(cmd));
 }
 void spu_wrch_tagupd_fast(spu_context* ctx, uint32_t v)
@@ -2716,12 +2819,15 @@ __attribute__((constructor)) static void spu_slot_verify_init(void)
     if (e) g_spu_slot_verify = atoi(e);
 }
 
+static void spu_job_entry_binary(spu_context* ctx, unsigned slot);   /* below the overlay sources */
+
 int spu_resident_slot_stale(spu_context* ctx, unsigned slot, uint32_t pc)
 {
     if (!g_spu_slot_verify) return 0;
     const uint32_t lsa = ctx->resident_code[slot].lsa;
     const uint32_t at = (pc & SPU_LS_MASK) & ~3u;
     if (at < lsa || at + 4 > lsa + ctx->resident_code[slot].size) return 0;
+    if (at == lsa && ctx->resident_code[slot].reloc) spu_job_entry_binary(ctx, slot);   /* may re-point the slot */
     const uint8_t* orig = vm_base + ctx->resident_code[slot].source_ea + (at - lsa);
     if (!memcmp(ctx->ls + at, orig, 4)) return 0;
     { static _Atomic int n = 0;
@@ -2849,6 +2955,69 @@ void spu_overlay_register_region_reloc(uint32_t content_ea, uint32_t span, int i
         s_reloc_img[image_id] = 1;
         __atomic_add_fetch(&g_spu_reg_gen, 1, __ATOMIC_RELEASE);
     }
+}
+
+/* GitHub #94: a job starts in the module its own descriptor names.
+ * The SPURS job manager calls a job module at its local-store base with the
+ * job descriptor in r4 (cellSpursJobMain2(context, job): eaBinary u64 at +0,
+ * sizeBinary u16 in 16-byte units at +8). On the PS3 the binary at that base is
+ * always the descriptor's, because the job manager loaded it there. Here the
+ * code that runs is chosen by the resident code slot covering the base, and
+ * in inFAMOUS 2 (US disc, Linux, after the karma movies) a slot still named
+ * the audio resampler (0x8ED580) where the job manager had put a reverb job
+ * (descriptor binary 0x908D80, its 0x4090 bytes laid out at the base): the
+ * resampler's lift read the reverb's input as its voice state, found a pitch
+ * step of 0 and halted (heqi at module +0x90), and the audio SPURS aborted.
+ * The descriptor is the job manager's own statement of what must run, so at a
+ * module entry whose descriptor names a different registered relocatable
+ * module, this does what the job manager's binary load does on the PS3: puts
+ * that binary's bytes at the base (if they are not already there), drops the
+ * other code slots it covers, and points this slot at it. A descriptor that
+ * names the slot's own module (every normal job start) costs three LS reads.
+ * PS3_SPU_JOB_BINARY_CHECK=0 turns it off. */
+static void spu_job_entry_binary(spu_context* ctx, unsigned slot)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("PS3_SPU_JOB_BINARY_CHECK"); on = !(e && e[0] == '0'); }
+    if (!on) return;
+    const uint32_t jd = ctx->gpr[4]._u32[0] & SPU_LS_MASK & ~3u;   /* the job descriptor */
+    if (jd + 12 > SPU_LS_SIZE) return;
+    const uint8_t* d = ctx->ls + jd;
+    const uint32_t ea_hi = ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | d[3];
+    const uint32_t ea = ((uint32_t)d[4] << 24) | ((uint32_t)d[5] << 16) | ((uint32_t)d[6] << 8) | d[7];
+    const uint32_t nbin = (((uint32_t)d[8] << 8) | d[9]) * 16u;
+    const uint32_t lsa = ctx->resident_code[slot].lsa;
+    if (ea_hi || ea == ctx->resident_code[slot].source_ea || !nbin) return;   /* the slot's own module */
+    const spu_ovl_src* o = NULL;
+    const int n = s_ovl_src_count;
+    for (int i = 0; i < n; i++)
+        if (s_ovl_src[i].reloc && !s_ovl_src[i].has_sig && !s_ovl_src[i].lift_lsa && s_ovl_src[i].src_ea == ea) {
+            o = &s_ovl_src[i];
+            break;
+        }
+    if (!o || !o->span || lsa + o->span > SPU_LS_SIZE) return;   /* not a job module we know: leave it */
+    const uint32_t len = nbin < o->span ? nbin : o->span;
+    if (!mfc_ea_range_committed(ea, len)) return;
+    const int had_img = ctx->resident_code[slot].image_id;
+    const uint32_t had_ea = ctx->resident_code[slot].source_ea;
+    const int ls_had = !memcmp(ctx->ls + lsa, vm_base + ea, len);
+    if (!ls_had) memcpy(ctx->ls + lsa, vm_base + ea, len);
+    for (unsigned s = 0; s < SPU_RESIDENT_CODE_SLOTS; ++s)   /* the load's eviction: spans it overwrote */
+        if (s != slot && ctx->resident_code[s].image_id &&
+            lsa < ctx->resident_code[s].lsa + ctx->resident_code[s].size &&
+            ctx->resident_code[s].lsa < lsa + o->span)
+            ctx->resident_code[s].image_id = 0;
+    ctx->resident_code[slot].size = o->span;
+    ctx->resident_code[slot].source_ea = ea;
+    ctx->resident_code[slot].image_id = o->image_id;
+    ctx->resident_code[slot].reloc = (uint32_t)o->reloc;
+    ctx->ib_gen++;
+    { static _Atomic int nlog = 0;
+      if (nlog < 16) { nlog++;
+          fprintf(stderr, "[spu-ovl] img=%d job at LS 0x%05X runs binary 0x%08X (image %d, 0x%X bytes) but slot %u named "
+                  "image %d (0x%08X); local store %s -- now image %d (GitHub #94)\n",
+                  ctx->image_id, lsa, ea, o->image_id, nbin, slot, had_img, had_ea,
+                  ls_had ? "already held it" : "did not hold it, loaded", o->image_id); } }
 }
 
 /* Register one-way runtime entries that replace the guest call stack.
@@ -4766,7 +4935,9 @@ void spu_indirect_branch(spu_context* ctx)
                 ((ce->slot >= 0 && spu_ibcache_slot_on()) ||
                  (ce->img == ctx->image_id && ce->ovl == ctx->resident_ovl && ce->task == ctx->resident_task))) {
                 const int cs = ce->slot;
-                if (cs < 0 || !spu_slot_word_stale(ctx, (unsigned)cs, pc)) {
+                /* the slot check can re-point the slot (a job module's entry, #94):
+                 * then ib_gen moved and the cached fn is the old module's */
+                if (cs < 0 || (!spu_slot_word_stale(ctx, (unsigned)cs, pc) && ce->gen == ctx->ib_gen)) {
                     if (cs >= 0 && ctx->resident_code[cs].reloc) ctx->code_base = ctx->resident_code[cs].lsa;
                     fn = ce->fn;
                     goto have_fn;

@@ -345,6 +345,10 @@ def verdict(h, ths, ovl_map):
         lines.append("presenting thread ran %s%%: %.0f%% in %s%s" % (
             "?" if rsx["ran_pct"] is None else "%.0f" % rsx["ran_pct"], ex[1], ex[0],
             (" -> " + lf[0]) if lf[0] != ex[0] else ""))
+        # (freezes.md 5.1) asleep in one place that is none of its own waits (FIFO, split ring, present): blocked
+        # there (e.g. an OS call such as CreateThread), not starved of commands
+        if rsx["ran_pct"] is not None and rsx["ran_pct"] < 25 and ex[1] >= 80 and                 not any(w in ex[0].lower() for w in ("fifo", "wait")):
+            lines[-1] += "  => BLOCKED there (the playlog's \"waited for commands\" is wrong for this frame)"
     others = sorted((t for t in ths if t is not main and t["kind"] == "PPU" and (t["ran_pct"] or 0) >= 50.0),
                     key=lambda t: -busy_score(t))
     for t in others[:2]:
