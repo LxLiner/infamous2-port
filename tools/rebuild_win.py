@@ -286,6 +286,10 @@ def run(step, cmd, cwd=PORT, env_defaults=None):
         # the port's own tools (relift_jobmod, lift_datamods, lift_relocmods)
         # find the toolkit through PS3RECOMP
         env = dict(os.environ, PS3RECOMP=TK)
+        # (GitHub #63) every tool in UTF-8 mode: the lifters write their C++ with open(path, "w") and the system's
+        # code page, and on a Japanese Windows (cp932) an em dash in the generated code stopped the build
+        # (UnicodeEncodeError). The tools started from here do not use -I, so their children inherit it too.
+        env["PYTHONUTF8"] = "1"
         for k, v in (env_defaults or {}).items():
             env.setdefault(k, v)
         # The game's SPU job lifts with merged chunks (spu3, 2026-11-08: exact on every
@@ -611,7 +615,7 @@ def step_inputs():
             if not os.path.isfile(prx) and os.path.isfile(ps3tool):
                 # ps3tool as a program (Linux: tools/setup.sh decrypts these in its step 4 already; this is for a
                 # later build that lost work/fw; Windows: when PowerShell could not run decrypt.ps1)
-                subprocess.run([sys.executable, "-I", ps3tool, "decrypt", dst, prx], timeout=300)
+                subprocess.run([sys.executable, "-I", "-X", "utf8", ps3tool, "decrypt", dst, prx], timeout=300)
             if not os.path.isfile(prx) and rpcs3_exe:
                 # RPCS3 is single-instance: one file per invocation, nothing else running
                 subprocess.run([rpcs3_exe, "--decrypt", dst], timeout=120)
@@ -882,7 +886,7 @@ def step_module():
                                             "game still open (Infamous2Recomp.exe in Task Manager)? Close it, then try again.")
                         time.sleep(0.5)
     pgo = os.environ.get("PORT_PGO", "")
-    cmd = [sys.executable, "-I", os.path.join(ROOT, "tools", "build_module.py"), "--port", PORT, "--engine", TK,
+    cmd = [sys.executable, "-I", "-X", "utf8", os.path.join(ROOT, "tools", "build_module.py"), "--port", PORT, "--engine", TK,
            "--out", os.path.join(build, "module-obj"), "--dll-dir", build,
            "--jobs", os.environ.get("PORT_JOBS", "8")]
     if pgo:

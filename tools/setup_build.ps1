@@ -449,7 +449,7 @@ $rebuild = Join-Path $PSScriptRoot "rebuild_win.py"
 if (-not $Pgo) {
     Step 8 "translating the game and compiling it (the long part: about 10 minutes)"
     "  compile log: work\logs\module.log"
-    Invoke-Native { & $py -I $rebuild --only $playerSteps }
+    Invoke-Native { & $py -I -X utf8 $rebuild --only $playerSteps }
     if ($LASTEXITCODE) { throw $buildFailed }
 } else {
     # rebuild_win.py with PORT_PGO / PORT_BUILD set for this one call; its lines go on to Setup and into $script:rbOut
@@ -459,7 +459,7 @@ if (-not $Pgo) {
         try {
             if ($PgoMode) { $env:PORT_PGO = $PgoMode } else { Remove-Item env:PORT_PGO -ErrorAction SilentlyContinue }
             if ($BuildDir) { $env:PORT_BUILD = $BuildDir } else { Remove-Item env:PORT_BUILD -ErrorAction SilentlyContinue }
-            Invoke-Native { & $py -I $rebuild @RbArgs } | ForEach-Object { $script:rbOut += $_; $_ }
+            Invoke-Native { & $py -I -X utf8 $rebuild @RbArgs } | ForEach-Object { $script:rbOut += $_; $_ }
             $script:rbRc = $LASTEXITCODE
         } finally {
             foreach ($k in @($keep.Keys)) {
@@ -493,7 +493,7 @@ if (-not $Pgo) {
     if ($kept) { Step 8 "translating the game, then compiling it with what the last training on this PC learned (about 10 minutes)" }
     elseif ($why) { Step 8 "translating the game (about 7 minutes)" }
     else { Step 8 "translating the game, then compiling a training build (about 10 minutes)" }
-    Invoke-Native { & $py -I $rebuild --only "inputs,port,firmware,ppu,spu,jobs" }
+    Invoke-Native { & $py -I -X utf8 $rebuild --only "inputs,port,firmware,ppu,spu,jobs" }
     if ($LASTEXITCODE) { throw $buildFailed }
     if ($kept) {
         "  compile log: work\logs\module.log"
